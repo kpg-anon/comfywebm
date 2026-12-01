@@ -28,7 +28,31 @@
 
 </div>
 
-https://github.com/user-attachments/assets/fd259a47-d185-4969-8ff3-c63de58a245d
+https://github.com/user-attachments/assets/b768ecef-d245-4529-b50f-446d4b2a4199
+
+## What's new in 1.2.4
+
+- **RIFE interpolation fixes**: no more black frames in the output when
+  another program (ComfyUI, for example) holds part of the graphics card's
+  memory, and no freezes during the RIFE step at 4K. RIFE now keeps one
+  picture on the card at a time (3.8 GB at 4K instead of 7.4 GB). When the
+  card still runs out, the chunk is made again once, and then the job stops
+  with a message instead of encoding black frames.
+
+Added in 1.2.3:
+
+- **RIFE interpolation**: slow motion with in-between frames made by a neural
+  network on the graphics card (Settings > Tools > Interpolation). Install
+  RIFE downloads it for you; the built-in method stays the default.
+- **Full screen**: `F` or the button at the top right of the picture; `F` or
+  Esc leaves.
+- **Presets for Mokachan and awoo**: VP9 WebM with Opus sound in quality mode.
+- **Timeline**: a click or drag on a range seeks; Ctrl+drag moves the range.
+- **Follow**: crop mode shows the whole picture, Shift+drag moves the view
+  across only, Ctrl+drag moves the whole path, and the lane's buttons sit in
+  a row above it.
+
+All changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Why
 

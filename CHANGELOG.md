@@ -7,6 +7,19 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- Interpolation with RIFE: black frames in the output when other programs
+  (ComfyUI, for example) held part of the graphics card's memory. RIFE kept
+  two pictures on the card at once (7.4 GB at 4K); it now keeps one (3.8 GB,
+  at almost the same speed). When the card still refuses work, the chunk is
+  made again once, and then the job stops with a message instead of encoding
+  black frames.
+- Interpolation with RIFE: the computer froze for seconds at a time during
+  the RIFE step at 4K. With the memory above and the near-lossless copy's
+  encoder held to 6 threads (1.4 GB of memory instead of 3.1 GB), a 4K test
+  with 3.3 GB of the card taken by another program ran without a freeze.
+
 ## [1.2.3] - 2026-11-26
 
 ### Added

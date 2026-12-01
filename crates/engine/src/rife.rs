@@ -164,11 +164,23 @@ fn last_line(s: &str) -> String {
     s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no message").trim().to_string()
 }
 
+/// What a RIFE run that did not work left behind.
+enum RifeFail {
+    /// the graphics card refused work (out of memory, mostly): it still exits 0 and
+    /// writes every picture, but the ones it could not make are black
+    Gpu(String),
+    Other(RunError),
+}
+
 /// Runs RIFE on the pictures in `input`, writing `n` pictures to `output`; `on_made` gets
 /// how many it has written so far (counted about 4 times a second).
-fn run_rife(rife: &Rife, input: &Path, output: &Path, n: u32, uhd: bool, cancel: &Cancel, mut on_made: impl FnMut(usize)) -> Result<(), RunError> {
+fn run_rife(rife: &Rife, input: &Path, output: &Path, n: u32, uhd: bool, cancel: &Cancel, mut on_made: impl FnMut(usize)) -> Result<(), RifeFail> {
     let mut cmd = command(&rife.exe);
-    cmd.arg("-i").arg(input).arg("-o").arg(output).arg("-n").arg(n.to_string()).arg("-m").arg(&rife.model).args(["-f", "%08d.png"]);
+    // -j 1:1:2: one picture on the graphics card at a time. The default (1:2:2) keeps two
+    // there, which doubled the memory for the same speed (measured at 4K on an RTX 4070
+    // laptop GPU: 7.4 GB and 14.1 s against 3.8 GB and 14.5 s); with another program
+    // holding 3.3 GB the default ran out, and 42 of 96 pictures came out black.
+    cmd.arg("-i").arg(input).arg("-o").arg(output).arg("-n").arg(n.to_string()).arg("-m").arg(&rife.model).args(["-f", "%08d.png", "-j", "1:1:2"]);
     if uhd {
         cmd.arg("-u");
     }
@@ -177,19 +189,19 @@ fn run_rife(rife: &Rife, input: &Path, output: &Path, n: u32, uhd: bool, cancel:
         cmd.current_dir(dir);
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| RunError::Failed(format!("Cannot run RIFE ({}): {e}", rife.exe.display())))?;
+    let mut child = cmd.spawn().map_err(|e| RifeFail::Other(RunError::Failed(format!("Cannot run RIFE ({}): {e}", rife.exe.display()))))?;
     let err = child.stderr.take().map(|e| std::thread::spawn(move || std::io::read_to_string(e).unwrap_or_default()));
     let mut last = std::time::Instant::now();
     let status = loop {
         if cancel.is_canceled() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(RunError::Canceled);
+            return Err(RifeFail::Other(RunError::Canceled));
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(e) => return Err(RunError::Failed(e.to_string())),
+            Err(e) => return Err(RifeFail::Other(RunError::Failed(e.to_string()))),
         }
         if last.elapsed() > Duration::from_millis(250) {
             last = std::time::Instant::now();
@@ -197,12 +209,25 @@ fn run_rife(rife: &Rife, input: &Path, output: &Path, n: u32, uhd: bool, cancel:
         }
     };
     let text = err.and_then(|h| h.join().ok()).unwrap_or_default();
+    // "vkQueueSubmit failed -4", "vkAllocateMemory failed": a picture it could not make
+    if let Some(l) = gpu_failure(&text) {
+        return Err(RifeFail::Gpu(l));
+    }
     let made = std::fs::read_dir(output).map(|d| d.count()).unwrap_or(0);
     if !status.success() || made < n as usize {
         // it lists the graphics cards first; the error is at the end
-        return Err(RunError::Failed(format!("RIFE did not make the in-between frames (exit {}, {made} of {n} pictures): {}", status.code().unwrap_or(-1), last_line(&text))));
+        return Err(RifeFail::Other(RunError::Failed(format!(
+            "RIFE did not make the in-between frames (exit {}, {made} of {n} pictures): {}",
+            status.code().unwrap_or(-1),
+            last_line(&text)
+        ))));
     }
     Ok(())
+}
+
+/// The first line of RIFE's error output that says the graphics card refused work.
+fn gpu_failure(text: &str) -> Option<String> {
+    text.lines().map(str::trim).find(|l| l.starts_with("vk") && l.contains("failed")).map(str::to_string)
 }
 
 /// Picture file `i` (from 1) in `dir`.
@@ -346,7 +371,9 @@ fn fill(
         b.extend(["-map".into(), "0:v".into()]);
     }
     b.extend(["-vf".into(), format!("scale=out_color_matrix={m_name}:out_range=tv,format={pix}")]);
-    b.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "8"].iter().map(|s| s.to_string()));
+    // 6 threads: RIFE (about 6 pictures a second at 4K) is the slow step. At 4K x264 used
+    // 3.1 GB with all 20 threads of the test PC, 1.4 GB with 6, still at 60 frames a second.
+    b.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-threads", "6"].iter().map(|s| s.to_string()));
     b.extend(["-colorspace".into(), space.clone(), "-color_primaries".into(), prim, "-color_trc".into(), trc, "-color_range".into(), "tv".into()]);
     b.extend(["-sn".into(), "-dn".into(), "-map_metadata".into(), "-1".into(), dense.to_string_lossy().into_owned()]);
     let mut enc_cmd = command(ffmpeg);
@@ -421,11 +448,37 @@ fn fill(
         let out = dir.join(format!("out{chunk}"));
         std::fs::create_dir_all(&out).map_err(|e| RunError::Failed(format!("Cannot create {}: {e}", out.display())))?;
         let n = r * (m + 1);
-        run_rife(rife, &in_dir, &out, n as u32, uhd, cancel, |made| {
-            // the pictures this chunk keeps, of those written so far
-            let part = (made * keep / n).min(keep);
-            on_fraction(((done_out + part) as f64 / expect_out.max((done_out + keep) as f64 + 1.0)).min(0.99));
-        })?;
+        // a chunk the graphics card failed (other programs took its memory) is made again
+        // once after a pause; a second failure stops the job rather than encode black frames
+        let mut tries = 0;
+        loop {
+            let res = run_rife(rife, &in_dir, &out, n as u32, uhd, cancel, |made| {
+                // the pictures this chunk keeps, of those written so far
+                let part = (made * keep / n).min(keep);
+                on_fraction(((done_out + part) as f64 / expect_out.max((done_out + keep) as f64 + 1.0)).min(0.99));
+            });
+            match res {
+                Ok(()) => break,
+                Err(RifeFail::Other(e)) => return Err(e),
+                Err(RifeFail::Gpu(_)) if tries == 0 => {
+                    tries += 1;
+                    let _ = std::fs::remove_dir_all(&out);
+                    std::fs::create_dir_all(&out).map_err(|e| RunError::Failed(format!("Cannot create {}: {e}", out.display())))?;
+                    for _ in 0..50 {
+                        if cancel.is_canceled() {
+                            return Err(RunError::Canceled);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                Err(RifeFail::Gpu(line)) => {
+                    let need = if (w as u64) * (h as u64) > 2560 * 1440 { "about 4 GB at 4K" } else { "about 1 GB at 1080p" };
+                    return Err(RunError::Failed(format!(
+                        "The graphics card ran out of memory while RIFE made the in-between frames (RIFE: \"{line}\"). RIFE needs {need}; close programs that hold graphics memory (ComfyUI, games, other video tools) and encode again, or choose the built-in interpolation in Settings > Tools."
+                    )));
+                }
+            }
+        }
         if tx.send((out, keep)).is_err() {
             return Err(fail_writer(writer));
         }
@@ -478,6 +531,18 @@ mod tests {
         assert_eq!(ratio(30.0 * 0.5 / 24.0), (5, 8));
         let (p, r) = ratio(0.437);
         assert!((p as f64 / r as f64 - 0.437).abs() < 0.005, "{p}/{r}");
+    }
+
+    #[test]
+    fn gpu_failures_are_found() {
+        let ok = "[0 Intel(R) Iris(R) Xe Graphics]  queueC=0[1]
+[1 NVIDIA GeForce RTX 4070 Laptop GPU]  fp16-p/s/a=1/1/1
+";
+        assert_eq!(gpu_failure(ok), None);
+        assert_eq!(gpu_failure(&format!("{ok}vkQueueSubmit failed -4
+vkQueueSubmit failed -4
+")).as_deref(), Some("vkQueueSubmit failed -4"));
+        assert!(gpu_failure("vkAllocateMemory failed -2").is_some());
     }
 
     #[test]

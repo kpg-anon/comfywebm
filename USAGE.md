@@ -357,8 +357,11 @@ building it yourself. For an overview and the downloads, see
     made by the model. Pictures are passed to RIFE about 1 GB at a time, so
     long clips do not need more temporary space than short ones (plus the
     copy). On an RTX 4070 laptop GPU: about 30 frames a second at 1080p, 6 at
-    4K; a 3 s 720p range at 0.5x took 21 s including the encode. HDR clips
-    need Tone map on. Splits and joined files use the built-in method.
+    4K; a 3 s 720p range at 0.5x took 21 s including the encode. RIFE needs
+    about 1 GB of the graphics card's memory at 1080p and 4 GB at 4K; when
+    other programs (ComfyUI, games) hold so much that it runs out, the job
+    stops with a message saying so. HDR clips need Tone map on. Splits and
+    joined files use the built-in method.
 - **Tracking** (Settings > Tools > Tracking) chooses what Follow's Track uses:
   - **Built-in**: compares the box's picture frame by frame on a small grey
     copy. Nothing to install.

@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-12-02
+
 ### Changed
 
 - The button that adds a range is now labelled "Add range" (was "+ Range")

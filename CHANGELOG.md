@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-12-02
+
 ### Added
 
 - Splits: Enter leaves crop mode (the Done button already showed the key, but

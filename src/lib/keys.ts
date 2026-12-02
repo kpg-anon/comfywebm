@@ -169,6 +169,9 @@ export function installKeys(actions: KeyActions): () => void {
       else handled = false;
     } else if (app.view === "splits" && k === " ") {
       splits.togglePlay?.();
+    } else if (app.view === "splits" && k === "\\") {
+      // held: the clips without the adjustments, as in the editor
+      app.adjustHold = true;
     } else if (app.view !== "editor" && k !== "q" && k !== "b") {
       // the editor is hidden: its keys do nothing
       handled = false;

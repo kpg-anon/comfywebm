@@ -7,6 +7,31 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Splits: Enter leaves crop mode (the Done button already showed the key, but
+  only Esc worked).
+
+### Changed
+
+- The start page lists the five most recent files (was ten). Removing one
+  shows the next; up to ten are still kept.
+
+### Fixed
+
+- The start page could scroll sideways: its column grew to the longest recent
+  file name.
+- Splits: the color adjustments did not show in the preview (the encode had
+  them). They now show on every clip, and `\` held shows the clips without
+  them, as in the editor.
+- Splits with no gap: a thin dark line between two parts in the preview at
+  some window sizes and UI scales, where two parts met at a fraction of a
+  screen pixel. Each part now reaches one screen pixel into its neighbour.
+- Splits, "Whole picture": a clip whose fitted size came out up to 2 px short
+  of its part after rounding to an even number got a 1 px black bar on each
+  side in the output, so two parts that should touch had a line between
+  them. The clip now fills the part in that case (stretched by at most 2 px).
+
 ## [1.2.5] - 2026-12-02
 
 ### Changed

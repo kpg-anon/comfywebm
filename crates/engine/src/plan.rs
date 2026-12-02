@@ -505,6 +505,17 @@ const LOOP_MEMORY: f64 = 512.0 * 1024.0 * 1024.0;
 /// More copies than this would make the command line too long (Windows: 32767 characters).
 const LOOP_MAX_COPIES: usize = 60;
 
+/// Splits: `scale` for the whole picture inside a space of `bx` x `by` (both even): the
+/// fitted size rounded to even, and the full space on an axis where that is at most 2 px
+/// short. Without that the rounding can leave a 1 px black bar between two parts that are
+/// meant to touch (the sizes of the parts come from the clips' shapes, rounded to even).
+fn fit_whole(bx: u32, by: u32) -> String {
+    let wide = format!("gte(iw*{by},ih*{bx})");
+    let w = format!("trunc({by}*iw/ih/2+0.5)*2");
+    let h = format!("trunc({bx}*ih/iw/2+0.5)*2");
+    format!("scale=w='if({wide},{bx},if(lte({bx}-{w},2),{bx},{w}))':h='if({wide},if(lte({by}-{h},2),{by},{h}),{by})'")
+}
+
 /// Splits: one clip's graph fragment, `[src]` (after its own source filters,
 /// in `pre`) fitted into `bx` x `by` with `fill`, at `fps`, repeated every
 /// `repeat` frames, placed in its tile (`pad`: tile size, offset, color), held
@@ -545,7 +556,8 @@ pub fn fit_fragment(
     let tail = tail.join(",");
     match fill {
         Fill::Bars => format!(
-            "{src}{pre},scale={bx}:{by}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={bx}:{by}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{tail}{out};"
+            "{src}{pre},{},pad={bx}:{by}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,{tail}{out};",
+            fit_whole(bx, by)
         ),
         Fill::Crop => format!(
             "{src}{pre},scale={bx}:{by}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={bx}:{by},setsar=1,{tail}{out};"
@@ -554,8 +566,9 @@ pub fn fit_fragment(
         Fill::Blur => format!(
             "{src}{pre},setsar=1,split[{tag}a][{tag}b];\
              [{tag}a]scale={bx}:{by}:force_original_aspect_ratio=increase:force_divisible_by=2,crop={bx}:{by},gblur=sigma=30,eq=brightness=-0.08[{tag}bg];\
-             [{tag}b]scale={bx}:{by}:force_original_aspect_ratio=decrease:force_divisible_by=2[{tag}fg];\
-             [{tag}bg][{tag}fg]overlay=(W-w)/2:(H-h)/2,setsar=1,{tail}{out};"
+             [{tag}b]{}[{tag}fg];\
+             [{tag}bg][{tag}fg]overlay=(W-w)/2:(H-h)/2,setsar=1,{tail}{out};",
+            fit_whole(bx, by)
         ),
     }
 }
@@ -2937,6 +2950,20 @@ mod tests {
         let mut m = std::collections::HashMap::new();
         m.insert("b.mp4".to_string(), other);
         (sp, m)
+    }
+
+    #[test]
+    fn whole_picture_fills_a_part_it_almost_fits() {
+        // 1080 * 720 / 1280 = 607.5: the part (608) is filled, not padded with 1 px bars
+        let f = fit_whole(608, 1080);
+        assert_eq!(
+            f,
+            "scale=w='if(gte(iw*1080,ih*608),608,if(lte(608-trunc(1080*iw/ih/2+0.5)*2,2),608,trunc(1080*iw/ih/2+0.5)*2))':h='if(gte(iw*1080,ih*608),if(lte(1080-trunc(608*ih/iw/2+0.5)*2,2),1080,trunc(608*ih/iw/2+0.5)*2),1080)'"
+        );
+        let s = fit_fragment("[r0]", "", "[v0]", "f0", crate::spec::Fill::Bars, 608, 1080, 30.0, None, None, None, None);
+        assert!(s.contains(&format!("{f},pad=608:1080:")), "{s}");
+        let s = fit_fragment("[r0]", "", "[v0]", "f0", crate::spec::Fill::Blur, 608, 1080, 30.0, None, None, None, None);
+        assert!(s.contains(&format!("[f0b]{f}[f0fg]")), "{s}");
     }
 
     #[test]

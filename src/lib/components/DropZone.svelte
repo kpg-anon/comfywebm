@@ -7,6 +7,8 @@
   let { onopen, onurl }: { onopen: () => void; onurl: (url: string) => void } = $props();
 
   let url = $state("");
+  /** the newest five; removing one shows the next of the ten kept */
+  const shown = $derived(app.recent.slice(0, 5));
 </script>
 
 <!-- The drop box stays in the middle of the window; the recent files hang below it in the
@@ -41,7 +43,7 @@
     {#if app.showRecent && app.recent.length}
       <div class="recent">
         <div class="rhead head-text">Recent</div>
-        {#each app.recent as p (p)}
+        {#each shown as p (p)}
           <div class="ritem">
             <button class="ropen" title={p} onclick={() => app.open(p)}>
               <Icon name="film" size={13} />
@@ -63,6 +65,9 @@
     flex: 1;
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
+    /* one column as wide as the page: without it the column grows to the longest recent
+       file name and the page scrolls sideways */
+    grid-template-columns: minmax(0, 1fr);
     justify-items: center;
     padding: 20px;
     min-height: 0;

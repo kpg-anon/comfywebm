@@ -3,6 +3,7 @@
   // master curve (ffmpeg eq, hue, curves). Each row has a reset button (or double-click
   // the slider); hold the eye (or \) to see the picture without them.
   import { app, NEUTRAL_ADJUST, isNeutral } from "$lib/state.svelte";
+  import { splits } from "$lib/splits.svelte";
   import { CURVE_PRESETS, isIdentity, normalize, type Pt } from "$lib/curve";
   import type { Adjust } from "$lib/types";
   import CurveEditor from "./CurveEditor.svelte";
@@ -34,7 +35,7 @@
     <button
       class="btn small eye"
       class:on={app.adjustHold}
-      disabled={!app.media || isNeutral(app.adjust)}
+      disabled={(!app.media && !(app.view === "splits" && splits.clips.length)) || isNeutral(app.adjust)}
       aria-label="Hold to see the original (or hold \). The preview is close to, but not exactly, what ffmpeg produces; Sample (P) shows the real result."
       onpointerdown={(e) => {
         if (e.button !== 0) return;

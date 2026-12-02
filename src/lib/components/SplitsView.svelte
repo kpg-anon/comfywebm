@@ -9,7 +9,7 @@
   // part (or Crop on its row) to choose the part of the picture to use.
   import { untrack } from "svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
-  import { app } from "$lib/state.svelte";
+  import { app, isNeutral } from "$lib/state.svelte";
   import { splits, frameOf, SHAPES, SIZES, type Shape, type SplitClip } from "$lib/splits.svelte";
   import { pickSplitClips } from "$lib/dialogs";
   import { fmtLen, fmtTime } from "$lib/time";
@@ -21,6 +21,7 @@
   import Seg from "./Seg.svelte";
   import Select from "./Select.svelte";
   import TimeField from "./TimeField.svelte";
+  import AdjustFilter from "./AdjustFilter.svelte";
   import CropOverlay from "./CropOverlay.svelte";
   import CropBar from "./CropBar.svelte";
   import SplitTrack from "./SplitTrack.svelte";
@@ -55,6 +56,9 @@
   const [cw, ch] = $derived(splits.canvas);
   const boxes = $derived(splits.boxes);
   const total = $derived(splits.length_);
+  /** the sidebar's color adjustments on each clip's picture (the encode applies them to every clip,
+   * before the clips are placed, so the gap color and the bars stay as they are) */
+  const adjFilter = $derived(!app.adjustHold && !isNeutral(app.adjust) ? "url(#cwm-adjust-splits)" : null);
 
   // --- preview ---
   let stageW = $state(0);
@@ -75,18 +79,107 @@
     return splits.sound === "none" || (typeof splits.sound === "number" && splits.sound !== i);
   };
 
+  /** The engine's size for the whole picture (rw x rh) in a space of bx x by (fit_whole in
+   * plan.rs): rounded to even, and the whole space on an axis where that is at most 2 px short. */
+  function fitWhole(rw: number, rh: number, bx: number, by: number): [number, number] {
+    const even = (v: number) => Math.trunc(v / 2 + 0.5) * 2;
+    if (rw * by >= rh * bx) {
+      const h = even((bx * rh) / rw);
+      return [bx, by - h <= 2 ? by : h];
+    }
+    const w = even((by * rw) / rh);
+    return [bx - w <= 2 ? bx : w, by];
+  }
+
   /**
-   * Where a clip's picture goes in a space of bw x bh: `wrap` is the part shown
-   * (its crop, or all of it) fitted in (cover: filling) the space, `media` the
-   * whole picture behind it. The same math as the engine's fit, so the preview
-   * matches the encode.
+   * Where a clip's picture goes in a space of bw x bh output pixels: `wrap` is the part
+   * shown (its crop, or all of it) fitted in (cover: filling) the space, `media` the
+   * whole picture behind it. The same math as the engine's fit, so the preview matches
+   * the encode. `unit` turns the result into screen pixels.
    */
-  function place(c: SplitClip, r: Rect, bw: number, bh: number, cover: boolean) {
+  function place(c: SplitClip, r: Rect, bw: number, bh: number, cover: boolean, unit = 1) {
     const [W, H] = frameOf(c);
-    const k = cover ? Math.max(bw / r.w, bh / r.h) : Math.min(bw / r.w, bh / r.h);
-    const ww = r.w * k;
-    const wh = r.h * k;
-    return { k, wrap: { x: (bw - ww) / 2, y: (bh - wh) / 2, w: ww, h: wh }, media: { x: -r.x * k, y: -r.y * k, w: W * k, h: H * k } };
+    let ww: number;
+    let wh: number;
+    if (cover) {
+      const k = Math.max(bw / r.w, bh / r.h);
+      ww = r.w * k;
+      wh = r.h * k;
+    } else [ww, wh] = fitWhole(r.w, r.h, bw, bh);
+    const kx = (ww / r.w) * unit;
+    const ky = (wh / r.h) * unit;
+    return {
+      k: kx,
+      wrap: { x: ((bw - ww) / 2) * unit, y: ((bh - wh) / 2) * unit, w: ww * unit, h: wh * unit },
+      media: { x: -r.x * kx, y: -r.y * ky, w: W * kx, h: H * ky },
+    };
+  }
+
+  type Placed = ReturnType<typeof place>;
+  /**
+   * Clip i's part on screen. With no gap, each part reaches one screen pixel into its
+   * neighbours, and so does its picture where it touches that side: two parts that meet
+   * at a fraction of a pixel otherwise leave a line of the black background between them.
+   */
+  function cellView(c: SplitClip, i: number, b: Rect) {
+    const shown = splits.shown(i);
+    const cover = splits.fill === "crop";
+    const fg = place(c, shown, b.w, b.h, cover, scale);
+    const bg = place(c, shown, b.w, b.h, true, scale);
+    const cell = { x: b.x * scale, y: b.y * scale, w: b.w * scale, h: b.h * scale };
+    if (!splits.split || splits.gap !== "none") return { cell, fg, bg };
+    // one screen pixel in the canvas's own units (the UI scale zooms the page)
+    const e = 1 / ((window.devicePixelRatio || 1) * (app.uiScale || 1));
+    const grow = (p: Placed, side: "l" | "r" | "t" | "b"): Placed => {
+      const w = { ...p.wrap };
+      const m = { ...p.media };
+      const ew = 0.01;
+      if (side === "l") {
+        w.x += e; // the part moves left by e: the picture stays where it was ...
+        if (p.wrap.x <= ew) {
+          w.x -= e; // ... unless it touches that side, then it grows with the part
+          w.w += e;
+          m.x += e;
+          if (p.media.x >= -ew) (m.x -= e), (m.w += e);
+        }
+      } else if (side === "t") {
+        w.y += e;
+        if (p.wrap.y <= ew) {
+          w.y -= e;
+          w.h += e;
+          m.y += e;
+          if (p.media.y >= -ew) (m.y -= e), (m.h += e);
+        }
+      } else if (side === "r") {
+        if (p.wrap.x + p.wrap.w >= cell.w - ew) {
+          w.w += e;
+          if (p.media.x + p.media.w <= p.wrap.w + ew) m.w += e;
+        }
+      } else if (p.wrap.y + p.wrap.h >= cell.h - ew) {
+        w.h += e;
+        if (p.media.y + p.media.h <= p.wrap.h + ew) m.h += e;
+      }
+      return { k: p.k, wrap: w, media: m };
+    };
+    let f = fg;
+    let g = bg;
+    const out = { ...cell };
+    const sides: ["l" | "r" | "t" | "b", boolean][] = [
+      ["l", b.x > 0.5],
+      ["t", b.y > 0.5],
+      ["r", b.x + b.w < cw - 0.5],
+      ["b", b.y + b.h < ch - 0.5],
+    ];
+    for (const [side, inner] of sides) {
+      if (!inner) continue;
+      f = grow(f, side);
+      g = grow(g, side);
+      if (side === "l") (out.x -= e), (out.w += e);
+      else if (side === "t") (out.y -= e), (out.h += e);
+      else if (side === "r") out.w += e;
+      else out.h += e;
+    }
+    return { cell: out, fg: f, bg: g };
   }
 
   // Playback: one clock for the whole output (requestAnimationFrame). Each
@@ -318,7 +411,9 @@
   $effect(() => {
     if (cropping === null) return;
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !(e.target instanceof HTMLInputElement)) {
+      // Enter and Esc both leave crop mode: each change is kept as it is made (setCrop),
+      // so there is no earlier crop to put back. A text field (the ratio) keeps its own keys.
+      if ((e.key === "Escape" || (e.key === "Enter" && !e.ctrlKey && !e.metaKey)) && !(e.target instanceof HTMLInputElement)) {
         e.preventDefault();
         cropping = null;
       }
@@ -511,11 +606,12 @@
             {@const c = cropClip}
             <div class="cropstage">
               {#if c.still}
-                <img class="whole" src={posters[c.path] || undefined} alt="" draggable="false" style:left="{cropBox.x}px" style:top="{cropBox.y}px" style:width="{cropBox.w}px" style:height="{cropBox.h}px" />
+                <img class="whole" src={posters[c.path] || undefined} alt="" draggable="false" style:filter={adjFilter} style:left="{cropBox.x}px" style:top="{cropBox.y}px" style:width="{cropBox.w}px" style:height="{cropBox.h}px" />
               {:else}
                 <video
                   class="whole"
                   bind:this={cropVideo}
+                  style:filter={adjFilter}
                   src={convertFileSrc(c.path)}
                   muted
                   preload="auto"
@@ -548,19 +644,15 @@
               {#each splits.clips as c, i (c.id)}
                 {@const b = boxes[i]}
                 {#if b}
-                  {@const bw = b.w * scale}
-                  {@const bh = b.h * scale}
-                  {@const shown = splits.shown(i)}
-                  {@const fg = place(c, shown, bw, bh, splits.fill === "crop")}
-                  {@const bg = place(c, shown, bw, bh, true)}
+                  {@const { cell, fg, bg } = cellView(c, i, b)}
                   <div
                     class="cell"
                     class:hidden={!splits.split && i !== current}
                     class:sel={selected === c.id && splits.split}
-                    style:left="{b.x * scale}px"
-                    style:top="{b.y * scale}px"
-                    style:width="{bw}px"
-                    style:height="{bh}px"
+                    style:left="{cell.x}px"
+                    style:top="{cell.y}px"
+                    style:width="{cell.w}px"
+                    style:height="{cell.h}px"
                     role="presentation"
                     onpointerdown={(e) => cellDown(e, i)}
                     onpointermove={dragMove}
@@ -571,11 +663,11 @@
                     use:wheelZoom={() => i}
                   >
                     {#if splits.fill === "blur"}
-                      <div class="wrap blur" style:left="{bg.wrap.x}px" style:top="{bg.wrap.y}px" style:width="{bg.wrap.w}px" style:height="{bg.wrap.h}px">
+                      <div class="wrap blur" style:filter={adjFilter ? `${adjFilter} blur(14px) brightness(0.9)` : null} style:left="{bg.wrap.x}px" style:top="{bg.wrap.y}px" style:width="{bg.wrap.w}px" style:height="{bg.wrap.h}px">
                         <img src={posters[c.path] || undefined} alt="" draggable="false" style:left="{bg.media.x}px" style:top="{bg.media.y}px" style:width="{bg.media.w}px" style:height="{bg.media.h}px" />
                       </div>
                     {/if}
-                    <div class="wrap" style:left="{fg.wrap.x}px" style:top="{fg.wrap.y}px" style:width="{fg.wrap.w}px" style:height="{fg.wrap.h}px">
+                    <div class="wrap" style:filter={adjFilter} style:left="{fg.wrap.x}px" style:top="{fg.wrap.y}px" style:width="{fg.wrap.w}px" style:height="{fg.wrap.h}px">
                       {#if c.still}
                         <img src={posters[c.path] || undefined} alt="" draggable="false" style:left="{fg.media.x}px" style:top="{fg.media.y}px" style:width="{fg.media.w}px" style:height="{fg.media.h}px" />
                       {:else}
@@ -757,6 +849,7 @@
       <button class="btn primary" disabled={n < 2 || app.ffmpegMissing || !!splits.planError} onclick={() => splits.enqueue(true)}>Encode</button>
     </div>
   {/if}
+  <AdjustFilter id="cwm-adjust-splits" />
 </div>
 
 <style>

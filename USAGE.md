@@ -45,8 +45,9 @@ building it yourself. For an overview and the downloads, see
     the preview) shows the whole picture with a crop rectangle, the aspect
     buttons of the editor plus Part (the shape of the space the clip fills;
     with Auto shapes the space follows the crop, so Part is free), a custom
-    ratio, x/y/w/h, and a zoom slider. In the preview, drag a part to move
-    its picture and use the wheel to zoom at the pointer.
+    ratio, x/y/w/h, and a zoom slider. Enter or Esc (or Done) leaves crop
+    mode. In the preview, drag a part to move its picture and use the wheel
+    to zoom at the pointer.
   - **By hand**: drag the line between two parts (side by side or stacked) to
     change their sizes.
   - **Match**: the Match button on a row makes that clip as long as the other
@@ -62,7 +63,9 @@ building it yourself. For an overview and the downloads, see
     and plays them together. Right-click a part or a row for crop, match,
     move and remove. The sidebar's settings (preset, size limit, format,
     codec, caption, watermark, adjustments, speed) apply to the result; the
-    sidebar's crop, rotation, flips, subtitles and cut-only do not.
+    sidebar's crop, rotation, flips, subtitles and cut-only do not. The
+    preview shows the adjustments on every clip (hold `\` for the clips
+    without them); the gap color and the bars stay as they are.
 - **Batch**: a tab for encoding many files with the same settings. Add files,
   a folder (optionally with subfolders) or drop them. Each file is planned with
   the current settings and checked: a picture too poor for the size limit,
@@ -478,7 +481,7 @@ building it yourself. For an overview and the downloads, see
   the app's own menu: undo, redo, cut, copy, paste, delete, select all), no
   browser keys such as Find, Print, Reload or zoom,
   hover text in the theme, and the window's size and position are kept between
-  runs. The empty state lists recent files. `?` lists every key.
+  runs. The empty state lists the five most recent files. `?` lists every key.
 - Output files never overwrite an existing file; a number is added instead.
   Metadata and chapters from the source are dropped.
 

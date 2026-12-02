@@ -7,6 +7,25 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- The button that adds a range is now labelled "Add range" (was "+ Range")
+  and has a tooltip. `N` still adds a range.
+
+### Fixed
+
+- Play edit went back to timeline order after a click on the timeline or on
+  a block in the output strip while it played: it kept playing past the end
+  of the range it landed in, through the rest of the file. Dragging blocks
+  to a new order while it played did the same. It now goes on from the range
+  under the playhead in output order, and a reorder while it plays takes
+  effect after the current range.
+- Open config folder said "Not opened: ... is not a folder or a media file".
+  The app's config folder is named `com.comfywebm.app`, and the check meant to
+  keep macOS programs (folders ending in `.app`) from starting refused it. Only
+  a real program bundle is refused now; on macOS the config folder opens in
+  Finder.
+
 ## [1.2.4] - 2026-11-30
 
 ### Fixed

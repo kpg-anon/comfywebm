@@ -31,13 +31,12 @@
 https://github.com/user-attachments/assets/b768ecef-d245-4529-b50f-446d4b2a4199
 
 > [!NOTE]
-> **v1.2.4.** RIFE interpolation no longer writes black frames, or freezes the
-> computer at 4K, when another program (ComfyUI, for example) holds part of the
-> graphics card's memory. RIFE now keeps one picture on the card at a time
-> (3.8 GB at 4K instead of 7.4 GB); if the card still runs out, the chunk is
-> made again once and then the job stops with a message. RIFE itself came in
-> 1.2.3 (Settings > Tools > Interpolation), along with full screen (`F`) and
-> presets for Mokachan and awoo.
+> **v1.2.5.** Play edit keeps to the output order: a click on the timeline
+> or on a block in the output strip while it plays no longer sends playback
+> through the rest of the file in timeline order, and blocks can be reordered
+> while it plays. The button for another range is now labelled "Add range"
+> (`N`). Open config folder works again. 1.2.4 fixed black frames and freezes
+> with RIFE interpolation when another program holds graphics card memory.
 
 ## Why
 

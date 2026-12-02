@@ -448,11 +448,16 @@ fn open_item(app: AppHandle, path: String) -> Result<(), String> {
         ["webm", "mp4", "mkv", "mov", "gif", "webp", "opus", "mp3", "m4a", "ogg", "png", "jpg", "jpeg", "avi"];
     let p = std::path::Path::new(&path);
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    // a macOS .app bundle is a folder, and opening it starts the program
-    if !(p.is_dir() && ext != "app" || p.is_file() && MEDIA.contains(&ext.as_str())) {
+    // a macOS .app bundle is a folder, and opening it starts the program; the app's own config
+    // folder (com.comfywebm.app) is a plain folder with that ending, so only a real bundle is refused
+    let named_app = p.is_dir() && ext == "app";
+    let bundle = named_app && p.join("Contents").join("Info.plist").is_file();
+    if !(p.is_dir() && !bundle || p.is_file() && MEDIA.contains(&ext.as_str())) {
         return Err(format!("Not opened: {path} is not a folder or a media file"));
     }
-    app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())
+    // macOS `open` treats any folder named *.app as a program; Finder shows it as a folder
+    let with = if cfg!(target_os = "macos") && named_app { Some("Finder") } else { None };
+    app.opener().open_path(&path, with).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

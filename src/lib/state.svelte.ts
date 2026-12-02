@@ -354,7 +354,11 @@ class AppState {
   private nextSegId = 1;
   /** Play the ranges one after another in output order. */
   playEdit = $state(false);
-  private editIdx = 0;
+  /** Play edit: id of the range being played (null between ranges after a seek). An id,
+   *  not a position, so a reorder while it plays keeps the place. */
+  private editId: number | null = null;
+  /** Play edit: where the last seek sent the playhead, until tickEdit has found its range. */
+  private editSeek: number | null = null;
 
   // crop, in source display pixels before rotate
   #cropMode = $state(false);
@@ -1438,6 +1442,7 @@ class AppState {
     if (el.seeking) this.queuedSeek = at;
     else el.currentTime = at;
     this.seekPending = true;
+    this.editSeek = v;
   }
 
   /**
@@ -1468,9 +1473,10 @@ class AppState {
     if (!v || !this.media) return;
     if (v.paused && this.playEdit && this.outSegments.length) {
       // continue the edit from the range under the playhead, or from the first
+      // (tickEdit finds the range from the playhead)
       const i = this.outSegments.findIndex((s) => this.current >= s.start && this.current < s.end - 0.01);
-      this.editIdx = i >= 0 ? i : 0;
       if (i < 0) this.seek(this.outSegments[0].start);
+      else this.editSeek = this.current;
       void v.play().catch(() => {});
       return;
     }
@@ -1540,26 +1546,44 @@ class AppState {
   /** Play the edit: at the end of a range jump to the next one in output order. */
   private tickEdit(v: HTMLVideoElement) {
     const list = this.outSegments;
-    const s = list[this.editIdx];
-    if (!s) return;
+    if (!list.length) return;
+    const under = (t: number) => list.find((s) => t >= s.start && t < s.end - 0.001);
+    // After a seek (a click on the timeline or the output strip, a key) go on from
+    // the range under the playhead. Between ranges it plays on into the next one.
+    if (this.editSeek !== null) {
+      this.editId = under(this.editSeek)?.id ?? null;
+      this.editSeek = null;
+    }
+    // until the seek lands, the player's time can still be the old position
+    if (this.seekPending && !v.ended) return;
+    let i = list.findIndex((s) => s.id === this.editId);
+    if (i < 0) {
+      const s = under(this.current);
+      if (s) this.editId = s.id ?? null;
+      else if (!v.ended) return;
+      i = s ? list.indexOf(s) : list.length - 1;
+    }
+    const s = list[i];
     if (this.current < s.end - 0.001 && !v.ended) return;
-    this.editIdx++;
-    if (this.editIdx >= list.length) {
-      this.editIdx = 0;
+    let next = i + 1;
+    if (next >= list.length) {
+      next = 0;
       if (!this.loop) {
         v.pause();
+        this.editSeek = null;
         this.seek(list[0].start);
         return;
       }
     }
-    this.seek(list[this.editIdx].start);
+    this.seek(list[next].start);
+    this.editId = list[next].id ?? null;
+    this.editSeek = null;
     if (v.paused) void v.play().catch(() => {});
   }
 
   togglePlayEdit() {
     this.playEdit = !this.playEdit;
     if (this.playEdit && this.outSegments.length) {
-      this.editIdx = 0;
       this.seek(this.outSegments[0].start);
       void this.video?.play().catch(() => {});
     } else this.video?.pause();

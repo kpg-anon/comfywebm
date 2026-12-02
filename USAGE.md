@@ -78,7 +78,8 @@ building it yourself. For an overview and the downloads, see
   and keep it, without a look-up first. It goes to your Downloads folder (or the
   folder set in Settings) in its own container (MP4, WebM, else MKV).
 - **Ranges**: one or more ranges on the timeline, set with `I` / `O` at the
-  playhead or by dragging handles; Ctrl+drag a range itself to move it with
+  playhead or by dragging handles. Add range (`N`) adds another one at the
+  playhead; Ctrl+drag a range itself to move it with
   its length kept. A click or drag on a range (or anywhere on the track) seeks,
   and the picture follows while you drag; a plain drag never moves a range. Several ranges are joined into one file, or
   sent as separate jobs with "Separate files". Play plays the selected range:
@@ -115,7 +116,9 @@ building it yourself. For an overview and the downloads, see
   ranges and crop, with the playhead at the selected range.
 - **Edit strip**: with two or more ranges, a strip under the timeline shows the
   joined output in order. Drag a block to change the order, click it to jump to
-  it, and "Play edit" plays the ranges one after another.
+  it, and "Play edit" plays the ranges one after another in that order. A
+  click on a range or a block while it plays goes on from there in output
+  order; a click between ranges plays on into the next range.
 - **Crop**: drawn on the picture with 8 handles (Crop, or `C`; Done goes back
   to the picture, which then shows only the cropped part), moved by dragging or with the
   arrow keys, numeric x/y/w/h. Aspect lock: free, 1:1, 16:9, 9:16, 4:3, 4:5,

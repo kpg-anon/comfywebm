@@ -512,7 +512,7 @@
         <div class="btnrow">
           <button class="btn" disabled={!app.media} onclick={() => app.markIn()}><Icon name="markIn" size={14} />In <kbd>I</kbd></button>
           <button class="btn" disabled={!app.media} onclick={() => app.markOut()}><Icon name="markOut" size={14} />Out <kbd>O</kbd></button>
-          <button class="btn" disabled={!app.media} onclick={() => app.addRange()}><Icon name="plus" size={14} />Range <kbd>N</kbd></button>
+          <button class="btn" disabled={!app.media} title="Add another range at the playhead (5 s, or up to the next range). Each range is a part of the file to keep; they are joined in the Output order." onclick={() => app.addRange()}><Icon name="plus" size={14} />Add range <kbd>N</kbd></button>
           <button class="btn" disabled={app.sel < 0} onclick={() => app.removeRange()} aria-label="Remove the selected range">
             <Icon name="x" size={14} />Remove{#if many}&nbsp;<kbd>Del</kbd>{/if}
           </button>

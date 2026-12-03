@@ -101,7 +101,7 @@ Windows, Linux and macOS.
 | <sub>Crop drawn on the picture, with aspect presets</sub> | <sub>Caption and a tiled watermark turned 30 degrees</sub> |
 | <img src="screenshots/batch.webp" alt="The batch tab with per-file checks"> | <img src="screenshots/queue.webp" alt="The encode queue"> |
 | <sub>Batch: every file checked against the settings, with one-click fixes</sub> | <sub>Queue: progress, attempts, Play, Reveal</sub> |
-| <img src="screenshots/settings.webp" alt="Settings with theme presets"> | <img src="screenshots/themes.webp" alt="The same editor in other themes"> |
+| <img src="screenshots/settings.webp" alt="Settings with theme presets" width="420"> | <img src="screenshots/themes.webp" alt="The same editor in four other themes, stacked" width="257"> |
 | <sub>Settings: themes, interface size, updates, settings file</sub> | <sub>Five theme presets and your own colors</sub> |
 
 ## Install

@@ -83,7 +83,10 @@ pub fn preset_token(spec: &EncodeSpec) -> String {
 
 /// Fills `{name} {start} {end} {codec} {height} {date} {preset}`.
 pub fn render(template: &str, spec: &EncodeSpec, info: &MediaInfo, out_height: u32) -> String {
-    let stem = Path::new(&spec.input)
+    // a timeline of several files: the file the output starts in; its own times when it stays in it
+    let pieces = if crate::clips::on(spec) { crate::clips::pieces(spec).unwrap_or_default() } else { Vec::new() };
+    let one = pieces.first().filter(|f| pieces.iter().all(|p| p.clip == f.clip));
+    let stem = Path::new(pieces.first().map_or(spec.input.as_str(), |p| spec.clips[p.clip].path.as_str()))
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "clip".into());
@@ -92,6 +95,7 @@ pub fn render(template: &str, spec: &EncodeSpec, info: &MediaInfo, out_height: u
     // joined files: the last range of the first file (others have their own timelines)
     let own = |i: usize| spec.segment_sources.get(i).and_then(|s| s.as_deref()).is_none_or(|p| p == spec.input);
     let end = spec.segments.iter().enumerate().rev().find(|(i, _)| own(*i)).map(|(_, s)| s.end).unwrap_or(info.duration);
+    let (start, end) = one.map_or((start, end), |f| (f.start, pieces.last().map_or(end, |p| p.end)));
     let t = if template.trim().is_empty() { crate::spec::DEFAULT_NAME_TEMPLATE } else { template };
     sanitize(
         &t.replace("{name}", &stem)

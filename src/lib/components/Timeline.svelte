@@ -9,63 +9,120 @@
   import SpeedLane from "./SpeedLane.svelte";
   import FollowLane from "./FollowLane.svelte";
   import RotateLane from "./RotateLane.svelte";
+  import ClipLane from "./ClipLane.svelte";
+  import { pickVideos } from "$lib/dialogs";
 
   import { convertFileSrc } from "@tauri-apps/api/core";
   import * as ipc from "$lib/ipc";
 
   let track = $state<HTMLDivElement>() as HTMLDivElement;
 
-  // Filmstrip and waveform behind the track. Made in the background after a
-  // file opens (cached on disk); a newer file or track replaces the request.
-  let filmUrl = $state<string | null>(null);
-  /** thumbnails side by side in the strip */
-  let filmN = $state(60);
+  /** the files on the timeline and where each starts; with one file, that file */
+  const parts = $derived(
+    app.multi
+      ? app.clips.map((c, i) => ({ id: c.id, path: c.path, info: c.info, start: app.clipStarts[i] }))
+      : app.media
+        ? [{ id: 0, path: app.media.path, info: app.media, start: 0 }]
+        : [],
+  );
+  async function addClips() {
+    try {
+      await app.addClips(await pickVideos("Add clips to the timeline"));
+    } catch (e) {
+      app.error = ipc.errText(e);
+    }
+  }
+
+  // Filmstrips and waveforms behind the track, by file. Made in the background, one file
+  // after another, after a file opens (cached on disk).
+  let films = $state.raw<Record<string, { url: string; n: number }>>({});
   // Slots across the whole (zoomed) strip at the picture's aspect ratio, as
   // high as the track; each shows the sprite tile nearest its middle.
-  const film = $derived.by(() => {
-    const m = app.media;
-    if (!m || m.audioOnly || !trackW || !m.video.height) return null;
-    const slotW = (app.trackH * m.video.width) / m.video.height;
-    const count = Math.max(1, Math.min(400, Math.round((trackW * zoom) / Math.max(12, slotW))));
-    const n = filmN;
-    return {
-      n,
-      slots: Array.from({ length: count }, (_, i) => i),
-      pick: (k: number) => Math.min(n - 1, Math.floor(((k + 0.5) / count) * n)),
-    };
+  const strips = $derived.by(() => {
+    if (!trackW || !dur) return [];
+    return parts.flatMap(({ id, path, info: m, start }) => {
+      const f = films[path];
+      if (!f || !m.video.height) return [];
+      const slotW = (app.trackH * m.video.width) / m.video.height;
+      const count = Math.max(1, Math.min(400, Math.round((trackW * zoom * (m.duration / dur)) / Math.max(12, slotW))));
+      return [
+        {
+          id,
+          ...f,
+          left: (start / dur) * 100,
+          width: (m.duration / dur) * 100,
+          slots: Array.from({ length: count }, (_, i) => i),
+          pick: (k: number) => Math.min(f.n - 1, Math.floor(((k + 0.5) / count) * f.n)),
+        },
+      ];
+    });
   });
-  let waveUrl = $state<string | null>(null);
+  // the files by path, so rearranging them does not load anything again
+  const filmKey = $derived(app.audioOnly || !app.showFilm || app.ffmpegMissing ? "[]" : JSON.stringify([...new Set(parts.map((p) => p.path))].sort()));
   $effect(() => {
-    const path = app.media?.path;
+    const paths: string[] = JSON.parse(filmKey);
     const exact = app.exactThumbs;
-    filmUrl = null;
-    if (!path || app.audioOnly || !app.showFilm || app.ffmpegMissing) return;
+    const had = untrack(() => films);
+    // (kept in a plain object here: reading `films` would run this effect again on each change)
+    let now = Object.fromEntries(paths.filter((p) => had[p]).map((p) => [p, had[p]]));
+    films = now;
     let live = true;
-    const show = ([p, n]: [string, number]) => {
-      if (!live) return;
-      filmUrl = convertFileSrc(p);
-      filmN = n;
-    };
-    // the key frame strip first (about a second), then the one from every frame replaces it
-    ipc
-      .timelineThumbs(path, false)
-      .then((r) => {
-        show(r);
-        if (exact && live) return ipc.timelineThumbs(path, true).then(show);
-      })
-      .catch(() => {});
+    // a newer request ends the one before it (lib.rs), so they are made one after another:
+    // the key frame strips first (about a second each), then the ones from every frame
+    void (async () => {
+      for (const all of exact ? [false, true] : [false])
+        for (const path of paths) {
+          if (!live) return;
+          if (!all && now[path]) continue;
+          try {
+            const [p, n] = await ipc.timelineThumbs(path, all);
+            if (live) films = now = { ...now, [path]: { url: convertFileSrc(p), n } };
+          } catch {
+            // no strip for this file
+          }
+        }
+    })();
     return () => (live = false);
   });
+  let waves = $state.raw<Record<string, string>>({});
+  /** a file's sound track in the output: the chosen one, or its first when it has fewer (plan.rs) */
+  const trackOf = (audio: { track: number }[]) => (audio.some((a) => a.track === app.audioTrack) ? app.audioTrack : 0);
+  const waveId = (path: string, t: number) => `${t}|${path}`;
+  const waveKey = $derived(
+    !app.showWave || app.ffmpegMissing
+      ? "[]"
+      : JSON.stringify(parts.filter((p) => p.info.audio.length).map((p) => [p.path, trackOf(p.info.audio)]).sort()),
+  );
   $effect(() => {
-    const path = app.media?.path;
-    const hasAudio = !!app.media?.audio.length;
-    const t = app.audioTrack;
-    waveUrl = null;
-    if (!path || !hasAudio || !app.showWave || app.ffmpegMissing) return;
+    const list: [string, number][] = JSON.parse(waveKey);
+    const had = untrack(() => waves);
+    let now = Object.fromEntries(list.map(([p, t]) => waveId(p, t)).filter((k) => had[k]).map((k) => [k, had[k]]));
+    waves = now;
     let live = true;
-    ipc.timelineWave(path, t).then((p) => live && (waveUrl = convertFileSrc(p))).catch(() => {});
+    void (async () => {
+      for (const [path, t] of list) {
+        if (!live) return;
+        if (now[waveId(path, t)]) continue;
+        try {
+          const p = await ipc.timelineWave(path, t);
+          if (live) waves = now = { ...now, [waveId(path, t)]: convertFileSrc(p) };
+        } catch {
+          // no waveform for this file
+        }
+      }
+    })();
     return () => (live = false);
   });
+  const sounds = $derived(
+    parts.flatMap(({ id, path, info: m, start }) => {
+      const url = m.audio.length ? waves[waveId(path, trackOf(m.audio))] : undefined;
+      return url && dur ? [{ id, url, left: (start / dur) * 100, width: (m.duration / dur) * 100 }] : [];
+    }),
+  );
+  /** joins between files, in timeline time */
+  const joins = $derived(app.multi ? app.clipStarts.slice(1) : []);
+  /** another range touches this edge: its handle is drawn inside the range, so both can be grabbed */
+  const touches = (i: number, t: number) => app.segments.some((s, k) => k !== i && (Math.abs(s.start - t) < 1e-3 || Math.abs(s.end - t) < 1e-3));
   let drag = $state<
     | { kind: "seek" }
     | { kind: "start" | "end"; i: number; snaps: number[] }
@@ -78,6 +135,14 @@
   let trackW = $state(0);
   /** Time under the pointer while it is over the track. */
   let hoverT = $state<number | null>(null);
+  /** the file under the pointer, once its thumbnails are there */
+  const hover = $derived.by(() => {
+    const t = hoverT;
+    if (t === null) return null;
+    const part = parts.findLast((p) => t >= p.start) ?? parts[0];
+    const film = part && films[part.path];
+    return film ? { part, film } : null;
+  });
   /** Ctrl is held: a range shows the move cursor (Ctrl + drag moves it) */
   let ctrlHeld = $state(false);
   $effect(() => {
@@ -158,9 +223,10 @@
     else zoomSpan(Math.min(a, b), Math.max(a, b));
   }
 
-  // a new file starts unzoomed
+  // a new file starts unzoomed (also adding the first clip; rearranging clips keeps the zoom)
+  const zoomFor = $derived(app.multi ? "" : app.media?.path);
   $effect(() => {
-    void app.media?.path;
+    void zoomFor;
     zoom = 1;
     viewStart = 0;
   });
@@ -259,7 +325,7 @@
       app.sel = i;
       const t = timeAt(e);
       app.seek(t);
-      const snaps = [0, dur, ...(app.cuts ?? [])];
+      const snaps = [0, dur, ...joins, ...(app.cuts ?? [])];
       app.segments.forEach((g, k) => k !== i && snaps.push(g.start, g.end));
       drag = { kind: "move", i, x0: e.clientX, t0: t, start0: app.segments[i].start, moved: false, snaps };
     } else if (kind === "seek") {
@@ -268,7 +334,7 @@
     } else {
       app.sel = i;
       // targets: the playhead where the drag began, the other ranges' edges, the file's ends
-      const snaps = [0, dur, app.current, ...(app.cuts ?? [])];
+      const snaps = [0, dur, app.current, ...joins, ...(app.cuts ?? [])];
       app.segments.forEach((g, k) => k !== i && snaps.push(g.start, g.end));
       drag = { kind, i, snaps };
     }
@@ -317,7 +383,8 @@
       }
       app.setEdge(drag.i, drag.kind, t);
       const s = app.segments[drag.i];
-      if (s) app.seek(drag.kind === "start" ? s.start : s.end);
+      if (s && drag.kind === "start") app.seek(s.start);
+      else if (s) app.seekEnd(s.end);
     }
   }
 
@@ -328,20 +395,24 @@
   }
 </script>
 
-<div class="timeline">
+<div class="timeline" data-drop="clips">
+  {#if app.draggingClips}
+    <div class="dropclips">Drop to add to the timeline</div>
+  {/if}
   <section class="panel tlp">
-  {#if filmUrl && hoverT !== null && !drag && app.media && dur > 0}
+  {#if hover && hoverT !== null && !drag && dur > 0}
     {@const ph = 96}
-    {@const pw = Math.round((ph * app.media.video.width) / Math.max(1, app.media.video.height))}
-    {@const k = Math.min(filmN - 1, Math.max(0, Math.floor((hoverT / dur) * filmN)))}
+    {@const v = hover.part.info.video}
+    {@const pw = Math.round((ph * v.width) / Math.max(1, v.height))}
+    {@const k = Math.min(hover.film.n - 1, Math.max(0, Math.floor(((hoverT - hover.part.start) / hover.part.info.duration) * hover.film.n)))}
     {@const x = (track?.offsetLeft ?? 0) + (pct(hoverT) / 100) * trackW}
     <div
       class="peek"
       style:left="{Math.min(Math.max(x - pw / 2, 4), (track?.offsetLeft ?? 0) + trackW - pw)}px"
       style:width="{pw}px"
       style:height="{ph}px"
-      style:background-image="url('{filmUrl}')"
-      style:background-size="{filmN * pw}px {ph}px"
+      style:background-image="url('{hover.film.url}')"
+      style:background-size="{hover.film.n * pw}px {ph}px"
       style:background-position="{-k * pw}px 0"
     ></div>
   {/if}
@@ -393,26 +464,32 @@
     onpointercancel={up}
     onpointerleave={() => (hoverT = null)}
   >
-    {#if filmUrl || waveUrl}
+    {#if strips.length || sounds.length}
       <div class="clip">
         <div class="pics" style:left="{-(viewStart / (viewLen || 1)) * 100}%" style:width="{zoom * 100}%">
-          {#if filmUrl && film}
-            {#each film.slots as k (k)}
-              <span
-                class="film"
-                style:left="{(k / film.slots.length) * 100}%"
-                style:width="{100 / film.slots.length}%"
-                style:background-image="url('{filmUrl}')"
-                style:background-size="{film.n * 100}% 100%"
-                style:background-position-x="{film.n > 1 ? (film.pick(k) / (film.n - 1)) * 100 : 0}%"
-              ></span>
-            {/each}
-          {/if}
-          {#if waveUrl}<div class="wave" style:mask-image="url('{waveUrl}')" style:-webkit-mask-image="url('{waveUrl}')"></div>{/if}
+          {#each strips as f (f.id)}
+            <div class="part" style:left="{f.left}%" style:width="{f.width}%">
+              {#each f.slots as k (k)}
+                <span
+                  class="film"
+                  style:left="{(k / f.slots.length) * 100}%"
+                  style:width="{100 / f.slots.length}%"
+                  style:background-image="url('{f.url}')"
+                  style:background-size="{f.n * 100}% 100%"
+                  style:background-position-x="{f.n > 1 ? (f.pick(k) / (f.n - 1)) * 100 : 0}%"
+                ></span>
+              {/each}
+            </div>
+          {/each}
+          {#each sounds as w (w.id)}
+            <div class="part" style:left="{w.left}%" style:width="{w.width}%"><div class="wave" style:mask-image="url('{w.url}')" style:-webkit-mask-image="url('{w.url}')"></div></div>
+          {/each}
         </div>
       </div>
     {/if}
-    <div class="rail" class:faint={filmUrl || waveUrl}></div>
+    {#each joins as j (j)}
+      {#if pct(j) > 0 && pct(j) < 100}<span class="join" style:left="{pct(j)}%"></span>{/if}
+    {/each}
     {#if app.cuts}
       {#each app.cuts as c (c)}
         {#if pct(c) >= 0 && pct(c) <= 100}<span class="cut" style:left="{pct(c)}%"></span>{/if}
@@ -429,12 +506,15 @@
       >
         {#if many}<span class="num">{i + 1}</span>{/if}
       </div>
-      <div class="handle in" class:active={i === app.sel} style:left="{pct(s.start)}%" role="presentation" onpointerdown={(e) => down(e, "start", i)}></div>
-      <div class="handle out" class:active={i === app.sel} style:left="{pct(s.end)}%" role="presentation" onpointerdown={(e) => down(e, "end", i)}></div>
+      <div class="handle in" class:touch={touches(i, s.start)} class:active={i === app.sel} style:left="{pct(s.start)}%" role="presentation" onpointerdown={(e) => down(e, "start", i)}></div>
+      <div class="handle out" class:touch={touches(i, s.end)} class:active={i === app.sel} style:left="{pct(s.end)}%" role="presentation" onpointerdown={(e) => down(e, "end", i)}></div>
     {/each}
     <div class="head" style:left="{pct(app.current)}%"></div>
   </div>
 
+  {#if app.multi}
+    <ClipLane {viewStart} {viewLen} />
+  {/if}
   {#if app.media && !app.audioOnly && app.rampLane}
     <SpeedLane {viewStart} {viewLen} />
   {/if}
@@ -490,7 +570,7 @@
         <button class="btn icon" disabled={!app.media || app.audioOnly} onclick={() => app.stepFrame(-1)} aria-label="One frame back (,)"><Icon name="stepBack" /></button>
         <button class="btn icon playbtn" disabled={!app.media} onclick={() => app.togglePlay()} aria-label="Play or pause (Space)"><Icon name={app.paused ? "play" : "pause"} /></button>
         <button class="btn icon" disabled={!app.media || app.audioOnly} onclick={() => app.stepFrame(1)} aria-label="One frame forward (.)"><Icon name="stepFwd" /></button>
-        <button class="btn icon" disabled={!app.media} onclick={() => app.seek(app.selSeg ? app.selSeg.end : app.duration)} aria-label="To the end of the range (Shift+O), or of the file"><Icon name="nextFrame" /></button>
+        <button class="btn icon" disabled={!app.media} onclick={() => app.seekEnd(app.selSeg ? app.selSeg.end : app.duration)} aria-label="To the end of the range (Shift+O), or of the file"><Icon name="nextFrame" /></button>
       </div>
     </div>
     <div class="sec rng">
@@ -513,6 +593,7 @@
           <button class="btn" disabled={!app.media} onclick={() => app.markIn()}><Icon name="markIn" size={14} />In <kbd>I</kbd></button>
           <button class="btn" disabled={!app.media} onclick={() => app.markOut()}><Icon name="markOut" size={14} />Out <kbd>O</kbd></button>
           <button class="btn" disabled={!app.media} title="Add another range at the playhead (5 s, or up to the next range). Each range is a part of the file to keep; they are joined in the Output order." onclick={() => app.addRange()}><Icon name="plus" size={14} />Add range <kbd>N</kbd></button>
+          <button class="btn" disabled={!app.media || app.audioOnly || !!app.busy || app.ffmpegMissing} title="Add videos to the timeline after the ones there, to join them into one file. Drag the clips under the timeline to rearrange them. Videos dropped on the timeline are added too." onclick={addClips}><Icon name="film" size={14} />Add clips</button>
           <button class="btn" disabled={app.sel < 0} onclick={() => app.removeRange()} aria-label="Remove the selected range">
             <Icon name="x" size={14} />Remove{#if many}&nbsp;<kbd>Del</kbd>{/if}
           </button>
@@ -659,8 +740,10 @@
   .play {
     flex: 0 0 auto;
   }
+  /* its buttons go onto a second line before the video tools are pushed under it */
   .rng {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 550px;
   }
   .tl-tools {
     flex: 0 1 auto;
@@ -723,6 +806,8 @@
   .track {
     position: relative;
     height: 26px;
+    border-radius: 3px;
+    background: var(--bg-input);
     cursor: pointer;
     touch-action: none;
   }
@@ -884,17 +969,34 @@
     mask-size: 100% 100%;
     -webkit-mask-size: 100% 100%;
   }
-  .rail.faint {
-    opacity: 0.35;
-  }
-  .rail {
+  .part {
     position: absolute;
-    left: 0;
-    right: 0;
-    top: calc(50% - 3px);
-    height: 6px;
-    border-radius: 3px;
-    background: var(--border);
+    top: 0;
+    bottom: 0;
+  }
+  /* where one file ends and the next begins */
+  .join {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: var(--bg-panel);
+    pointer-events: none;
+  }
+  .dropclips {
+    position: absolute;
+    inset: 4px;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px dashed var(--accent);
+    border-radius: var(--radius, 8px);
+    background: color-mix(in srgb, var(--bg-app) 80%, transparent);
+    color: var(--text-primary);
+    font-size: 15px;
+    pointer-events: none;
   }
   .sel {
     position: absolute;
@@ -941,6 +1043,19 @@
     width: 4px;
     border-radius: 2px;
     background: color-mix(in srgb, var(--range) 55%, transparent);
+  }
+  /* two ranges end to end: each handle inside its own range */
+  .handle.in.touch {
+    margin-left: 0;
+  }
+  .handle.out.touch {
+    margin-left: -10px;
+  }
+  .handle.in.touch::after {
+    left: 0;
+  }
+  .handle.out.touch::after {
+    left: 6px;
   }
   .handle.active::after {
     background: var(--range);

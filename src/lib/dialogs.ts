@@ -46,10 +46,10 @@ export const pickSplitClips = async (): Promise<string[]> => {
   return Array.isArray(r) ? r : [r];
 };
 
-export const pickVideos = async (): Promise<string[]> => {
+export const pickVideos = async (title = "Open video"): Promise<string[]> => {
   const r = await open({
     multiple: true,
-    title: "Open video",
+    title,
     filters: [{ name: "Video", extensions: VIDEO_EXT }, { name: "All files", extensions: ["*"] }],
   });
   if (!r) return [];

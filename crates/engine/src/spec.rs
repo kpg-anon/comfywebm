@@ -530,6 +530,18 @@ pub struct Segment {
     pub end: f64,
 }
 
+/// A file on a timeline of several files (clips.rs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub path: String,
+    /// seconds of the timeline it takes: its whole length
+    pub duration: f64,
+    /// zoomed until it fills the first file's frame (what reaches past it is cut off), not
+    /// fitted whole with bars
+    #[serde(default)]
+    pub fill: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Crop {
     pub x: f64,
@@ -678,6 +690,12 @@ pub struct EncodeSpec {
     /// Ranges from other files are fitted to `input`'s frame size and rate.
     #[serde(default)]
     pub segment_sources: Vec<Option<String>>,
+    /// a timeline of several files, one after another; `input` is the first. Every time in
+    /// the job is then timeline time, and every file is fitted to `input`'s picture size and
+    /// frame rate before the crop, so all the edits apply across the files (clips.rs).
+    /// Empty = `input` alone.
+    #[serde(default)]
+    pub clips: Vec<Clip>,
     /// another sound file in place of, or mixed with, the source's sound
     #[serde(default)]
     pub music: Option<Music>,

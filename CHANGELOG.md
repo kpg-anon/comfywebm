@@ -7,6 +7,30 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Several videos on the timeline, joined into one file: "Add clips" under the
+  timeline (or dropping videos on it) puts them after the ones there. A row of
+  blocks under the thumbnails shows the clips: drag a block to rearrange, click
+  it to go to its start, x to take it off. Each clip gets a range, so its ends
+  can be trimmed. Ranges and keyframes move with their clip, playback goes over
+  the joins, undo covers all of it, and the crop, adjustments, rotation, speed
+  ramp and Follow work over the whole timeline. Clips of another size or frame
+  rate are fitted into the first clip's, with black bars; "Fill frame" zooms
+  them until they fill it instead (all of them, or one with the button on its
+  block). A clip without sound is silent.
+
+### Changed
+
+- Opening or dropping several videos in the editor puts them on one timeline,
+  in file name order. Dropped on the Queue they are still one job each.
+
+### Fixed
+
+- The grey bar across the middle of the thumbnail strip is gone, also while the
+  thumbnails load.
+- Two ranges that touch: both handles can be grabbed at the join.
+
 ## [1.2.6] - 2026-12-02
 
 ### Added

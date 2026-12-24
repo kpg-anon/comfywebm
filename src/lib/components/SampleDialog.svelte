@@ -7,6 +7,9 @@
   import type { SpeedPoint } from "$lib/types";
 
   const s = $derived(app.sample!);
+  // the source's file there, and the sample's start in it (several files on the timeline)
+  const file = $derived(app.fileAt(s.at));
+  const at0 = $derived(s.at - file.off);
   let box: HTMLDivElement;
   // Side by side with the source over the same 3 seconds (the source on the
   // left, cut to the same crop); the source restarts whenever the sample
@@ -24,17 +27,17 @@
     const t = v.currentTime;
     if (src) {
       // follow the sample: restart with it, and correct a drift over 0.25 s
-      const want = s.at + t * speed;
-      if (t < lastT - 0.5) src.currentTime = pts.length ? s.at : want;
+      const want = at0 + t * speed;
+      if (t < lastT - 0.5) src.currentTime = pts.length ? at0 : want;
       else if (!pts.length && Math.abs(src.currentTime - want) > 0.25) src.currentTime = want;
-      const rate = pts.length ? Math.min(16, Math.max(0.0625, ramp.speedAt(pts, src.currentTime))) : speed;
+      const rate = pts.length ? Math.min(16, Math.max(0.0625, ramp.speedAt(pts, file.off + src.currentTime))) : speed;
       if (Math.abs(src.playbackRate - rate) > 0.005) src.playbackRate = rate;
       if (src.paused !== v.paused) void (v.paused ? src.pause() : src.play().catch(() => {}));
     }
     lastT = t;
   }
   function sourceTime() {
-    if (src && src.currentTime > s.at + app.sampleSecs + 0.05) src.currentTime = s.at;
+    if (src && src.currentTime > at0 + app.sampleSecs + 0.05) src.currentTime = at0;
   }
 
   $effect(() => {
@@ -81,7 +84,7 @@
       <!-- svelte-ignore a11y_media_has_caption -->
       <!-- compare: the source on the left, with the same crop, and the sample on the right, at the same size -->
       <div class="panes" class:two={compare}>
-        {#if compare && app.videoSrc}
+        {#if compare && file.src}
           {@const c = app.crop}
           <div class="pane">
             <div class="cap small muted">Source{app.usingProxy ? " (preview copy)" : ""}{c ? ", same crop" : ""}, no filters</div>
@@ -89,7 +92,8 @@
             <div class="cropbox" style:--ratio={c ? c.w / c.h : app.srcW / app.srcH}>
               <video
                 bind:this={src}
-                src={app.videoSrc}
+                src={file.src}
+                style:object-fit={file.fill ? "cover" : null}
                 muted
                 autoplay
                 playsinline
@@ -97,7 +101,7 @@
                 style:top={c ? `${(-c.y / c.h) * 100}%` : "0"}
                 style:width={c ? `${(app.srcW / c.w) * 100}%` : "100%"}
                 style:height={c ? `${(app.srcH / c.h) * 100}%` : "100%"}
-                onloadedmetadata={(e) => ((e.currentTarget as HTMLVideoElement).currentTime = s.at)}
+                onloadedmetadata={(e) => ((e.currentTarget as HTMLVideoElement).currentTime = at0)}
                 ontimeupdate={sourceTime}
               ></video>
             </div>

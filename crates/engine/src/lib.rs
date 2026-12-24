@@ -3,6 +3,7 @@
 
 pub mod autocolor;
 pub mod canvas;
+pub mod clips;
 pub mod wb;
 pub mod config;
 pub mod gyro;

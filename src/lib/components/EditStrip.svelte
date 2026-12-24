@@ -15,14 +15,12 @@
   const num = (s: (typeof list)[number]) => app.segments.indexOf(s) + 1;
   const lenText = (t: number) => (t < 60 ? `${t.toFixed(1)}s` : fmtTime(t).replace(/\.\d+$/, ""));
 
-  /** Output position the pointer is over: the gap before the block whose middle is right of x. */
-  function slotAt(x: number): number {
+  /** The gap a block dragged from `from` goes to: dropped on another block, it takes that one's place. */
+  function slotAt(x: number, from: number): number {
     const blocks = [...strip.querySelectorAll<HTMLElement>(".blk")];
-    for (let i = 0; i < blocks.length; i++) {
-      const r = blocks[i].getBoundingClientRect();
-      if (x < r.left + r.width / 2) return i;
-    }
-    return blocks.length;
+    let k = blocks.findIndex((b) => x < b.getBoundingClientRect().right);
+    if (k < 0) k = blocks.length - 1;
+    return k > from ? k + 1 : k;
   }
 
   function down(e: PointerEvent, i: number) {
@@ -36,7 +34,7 @@
     if (!drag) return;
     if (!drag.moved && Math.abs(e.clientX - drag.x0) < 5) return;
     drag.moved = true;
-    drag.to = slotAt(e.clientX);
+    drag.to = slotAt(e.clientX, drag.from);
   }
 
   function up(e: PointerEvent, i: number) {
@@ -68,13 +66,14 @@
         style:flex-grow={Math.max(0.0001, s.end - s.start)}
         role="button"
         tabindex="-1"
-        title="Range {num(s)}: {fmtTime(s.start)} to {fmtTime(s.end)}. Drag to reorder."
+        title="Range {num(s)}{app.multi ? ` (${app.fileAt(s.start).name})` : ''}: {fmtTime(s.start)} to {fmtTime(s.end)}. Drag to reorder."
         onpointerdown={(e) => down(e, i)}
         onpointermove={move}
         onpointerup={(e) => up(e, i)}
         onpointercancel={() => (drag = null)}
       >
         <span class="n">{num(s)}</span>
+        {#if app.multi}<span class="name">{app.fileAt(s.start).name}</span>{/if}
         <span class="len mono">{lenText(s.end - s.start)}</span>
       </div>
     {/each}
@@ -84,6 +83,11 @@
   <button class="btn small" class:on={app.playEdit} aria-pressed={app.playEdit} title="Play the ranges one after another in output order" onclick={() => app.togglePlayEdit()}>
     <Icon name={app.playEdit && !app.paused ? "pause" : "play"} size={11} />Play edit
   </button>
+  {#if app.oddClips.length}
+    <button class="btn small" class:on={app.allFilled} aria-pressed={app.allFilled} title="Zoom every clip until it fills the first clip's frame, without black bars; what reaches past the frame is cut off, the same on both sides. Off: each clip whole, with bars. Clips you add later follow this. One clip alone: the button on its block." onclick={() => app.fillAll(!app.allFilled)}>
+      <Icon name="full" size={11} />Fill frame
+    </button>
+  {/if}
   {#if app.reordered}
     <button class="btn small" title="Join the ranges in timeline order again" onclick={() => app.resetOrder()}>Timeline order</button>
   {/if}
@@ -143,6 +147,13 @@
   }
   .n {
     font-weight: 700;
+  }
+  .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
   .len {
     font-size: 10px;

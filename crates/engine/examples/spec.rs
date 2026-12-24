@@ -37,10 +37,10 @@ fn real_main() -> Result<(), String> {
     let st = tools::status(&t);
     let ffmpeg = t.ffmpeg.ok_or("ffmpeg not found")?;
     let ffprobe = t.ffprobe.ok_or("ffprobe not found")?;
-    let info = probe::probe(&ffprobe, &spec.input)?;
-    // the other files ranges come from (joins, splits), probed as the app does
+    let info = comfywebm_engine::clips::info(&spec, probe::probe(&ffprobe, &spec.input)?);
+    // the other files ranges come from (joins, splits, a timeline of several), probed as the app does
     let mut sources = std::collections::HashMap::new();
-    for p in spec.segment_sources.iter().flatten() {
+    for p in spec.segment_sources.iter().flatten().chain(spec.clips.iter().map(|c| &c.path)) {
         if p != &spec.input && !sources.contains_key(p) {
             sources.insert(p.clone(), probe::probe(&ffprobe, p)?);
         }

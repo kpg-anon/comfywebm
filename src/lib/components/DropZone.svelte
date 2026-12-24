@@ -17,7 +17,7 @@
   <div class="box" class:joined={app.showRecent && app.recent.length > 0}>
     <Icon name="film" size={40} />
     <div class="big">Drop a video here</div>
-    <div class="muted small">Several files at once each become a whole-file job in the queue.</div>
+    <div class="muted small">Several at once go on the timeline one after another. Drop them on the Queue instead for one job each.</div>
     <button class="btn primary" onclick={onopen}><Icon name="open" size={14} />Open file <kbd>Ctrl+O</kbd></button>
     {#if app.busy}<div class="muted">{app.busy}</div>{/if}
 

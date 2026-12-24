@@ -322,6 +322,18 @@ if run pic_seq webm; then
   report splits_picture_then_video $ok "duration=$d"
 else fail_run splits_picture_then_video; fi
 
+# two files on one timeline (4 s wide, 3 s tall): one range over the join, 3 to 6 s, is 1 s of the
+# first and 2 s of the second, in the first one's frame with black bars beside the tall picture
+spec timeline "{\"input\":\"$wide\",\"clips\":[{\"path\":\"$wide\",\"duration\":4},{\"path\":\"$tall\",\"duration\":3}],\"segments\":[{\"start\":3,\"end\":6}],$aud}"
+if run timeline webm; then
+  d=$(val "$info" duration); w=$(val "$info" width); h=$(val "$info" height)
+  # brightest grey value of the left edge before and after the join
+  edge() { ffmpeg -v error -ss "$1" -i "$out" -vf crop=16:ih:0:0,format=gray -frames:v 1 -f rawvideo - | od -An -tu1 -v | tr -s ' ' '\n' | sort -n | tail -1; }
+  before=$(edge 0.5); after=$(edge 2)
+  ok=0; near "$d" 3 0.1 && has_audio "$out" && [ "$before" -gt 60 ] && [ "$after" -lt 40 ] && ok=1
+  report timeline_two_files $ok "${w}x$h duration=$d left edge before=$before after=$after"
+else fail_run timeline_two_files; fi
+
 # 18. speed ramp: 0.5x at 0 s to 2x at 4 s on a 6 s clip with sound; the output is
 # ln(4)/0.375 + 1 = 4.697 s, and the sound ends with the picture (also reversed, and
 # over two ranges in reverse order: 3-6 then 0-2 with points 1 s 0.5x, 5 s 2x = 5.246 s)

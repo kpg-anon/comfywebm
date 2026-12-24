@@ -80,7 +80,7 @@ pub fn need(spec: &EncodeSpec, info: &MediaInfo) -> Option<Need> {
     if !spec.smooth_slowmo || spec.interp_method != InterpMethod::Rife || info.audio_only || spec.codec.is_image() {
         return None;
     }
-    if spec.layout.is_some() || spec.segment_sources.iter().any(|s| s.is_some()) {
+    if spec.layout.is_some() || spec.segment_sources.iter().any(|s| s.is_some()) || crate::clips::on(spec) {
         return None;
     }
     let src = info.video.fps;

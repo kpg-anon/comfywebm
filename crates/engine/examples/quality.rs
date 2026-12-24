@@ -17,7 +17,7 @@ fn main() {
     let (ffmpeg, ffprobe) = (t.ffmpeg.expect("ffmpeg"), t.ffprobe.expect("ffprobe"));
     let info = probe::probe(&ffprobe, &spec.input).expect("probe");
     let t0 = Instant::now();
-    match quality::check(&ffmpeg, &spec, &info, true, &std::env::temp_dir(), &Cancel::new()) {
+    match quality::check(&ffmpeg, &spec, &info, true, None, &std::env::temp_dir(), &Cancel::new()) {
         Ok(v) => println!("VMAF {v:.1} in {:.1} s (window {:?})", t0.elapsed().as_secs_f64(), quality::window(&spec, &info)),
         Err(e) => println!("error: {e:?}"),
     }

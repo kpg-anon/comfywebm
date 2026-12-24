@@ -21,7 +21,29 @@ building it yourself. For an overview and the downloads, see
   drop onto the preview area), and web links through yt-dlp: title, uploader,
   duration and thumbnail before downloading, a quality choice (Best available
   unless another is picked), and an optional "only download part" start and
-  end. Dropping or opening several files adds one whole-file job each.
+  end. Several videos opened or dropped at once go on one timeline, in file
+  name order; dropped on the Queue they become one whole-file job each.
+- **Several clips on the timeline**: "Add clips" under the timeline, or videos
+  dropped on the timeline, go after the ones there and are joined into one
+  file. The row of blocks under the thumbnails is the clips: drag one to
+  rearrange them, click it to go to its start, x takes it off the timeline (the
+  file is not touched). Each clip gets a range over all of it: drag its ends to
+  trim, or remove it to leave the clip out. Ranges, keyframes and scene cuts
+  move with their clip. A block dropped on another takes its place, in this row
+  and in the Output strip. While every clip has one range, dragging in the
+  Output strip moves the clips too; with a clip cut into several ranges it
+  orders the ranges only, and moving a clip puts it back in timeline order. The first clip sets the picture size and frame rate; others are fitted
+  into it with black bars, and a clip without sound is silent. "Fill frame"
+  (beside Play edit, when a clip has another shape) zooms every clip until it fills the
+  frame, cutting off what reaches past it evenly on both sides; clips added
+  later follow the last choice. The button on a clip's block does it for that
+  clip alone. The crop,
+  adjustments, rotation, speed ramp, Follow and fades are over the whole
+  timeline. Black bars, Auto color and tracking read the clip at the playhead.
+  Gyroflow and RIFE work on one file, so the other stabilizer and the built-in
+  interpolation are used; Cut only copies one range of one clip. Videos only:
+  Splits also joins pictures. The arrangement is not kept when the file is
+  closed; a job's Edit button in the queue brings it back.
 - **Splits**: a tab for combining two or more videos or pictures (PNG,
   JPEG, WebP, BMP, TIFF) into one output. Add them (button or drop), set each
   video's start and end, and reorder them. How to combine: side by side (the

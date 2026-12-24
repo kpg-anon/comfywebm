@@ -6,7 +6,8 @@
 
   let copied = $state(false);
 
-  const m = $derived(app.media);
+  // several files on the timeline: the one at the playhead
+  const m = $derived(app.multi ? (app.clips[app.clipIndex]?.info ?? null) : app.media);
 
   function gcd(a: number, b: number): number {
     return b ? gcd(b, a % b) : a;

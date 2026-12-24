@@ -759,6 +759,9 @@ pub struct SegmentFilters<'a> {
     pub stabilize: Option<&'a str>,
     pub tonemap: bool,
     pub anamorphic: bool,
+    /// a timeline of several files: fits this file into the first one's frame and rate, before
+    /// the crop and everything after it, which are made on that frame
+    pub fit: Option<&'a str>,
     pub crop: Option<(u32, u32, u32, u32)>,
     pub rotate: u32,
     pub mirror: bool,
@@ -794,6 +797,9 @@ pub fn segment_chain(sf: &SegmentFilters, start: f64) -> Vec<String> {
         // crop coordinates are in display pixels, so resample to square pixels first
         f.push("scale=trunc(iw*sar/2)*2:ih".into());
         f.push("setsar=1".into());
+    }
+    if let Some(fit) = sf.fit {
+        f.push(fit.into());
     }
     if let Some(a) = sf.adjust {
         f.extend(adjust_filters(a));
@@ -1016,12 +1022,34 @@ fn still_rate(duration_out: f64, fade: bool) -> (f64, String) {
 const STILL_GOP_SECS: f64 = 10.0;
 
 pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned, String> {
+    if !crate::clips::on(spec) {
+        return build_on(spec, info, opts, None, &[]);
+    }
+    let (mut s, first, starts, fills) = crate::clips::expand(spec, info)?;
+    if spec.stream_copy && spec.container != Container::Audio {
+        // one range of one file can be copied; a join has to be encoded
+        if s.segments.len() > 1 {
+            return Err("Cut only (stream copy) makes one range of one file. Turn on Separate files, or turn off Cut only to join the clips.".into());
+        }
+        let path = s.segment_sources.remove(0).unwrap_or_default();
+        let m = if path == s.input { Some(&first) } else { opts.sources.and_then(|m| m.get(&path)) };
+        let m = m.ok_or(format!("{path} was not read. Open it again."))?;
+        s.input = path;
+        return build_on(&s, m, opts, None, &[]);
+    }
+    build_on(&s, &first, opts, Some(&starts), &fills)
+}
+
+/// `starts`: the ranges are of the files of one timeline (clips.rs), and this is where each
+/// range's file starts on it. The keyframes are in timeline time. `fills`: the ranges whose
+/// file is zoomed to fill the first one's frame.
+fn build_on(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts, starts: Option<&[f64]>, fills: &[bool]) -> Result<Planned, String> {
     let layout = spec.layout.as_ref();
     if layout.is_some() && spec.container == Container::Audio {
         return Err("Splits make a picture: choose a video format (WebM, MP4, GIF or WebP).".into());
     }
     if spec.container == Container::Audio {
-        return build_audio(spec, info, opts);
+        return build_audio(spec, info, opts, starts);
     }
     if spec.stream_copy && layout.is_none() {
         return build_copy(spec, info, opts);
@@ -1103,7 +1131,10 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
             .collect::<Result<_, String>>()?
     };
     // splits: every clip is treated as a file of its own, the first one too
-    let mixed = layout.is_some() || seg_src.iter().any(|s| s.is_some());
+    let mixed = layout.is_some() || starts.is_some() || seg_src.iter().any(|s| s.is_some());
+    // ranges of other files that have no place in the time of `input` (Batch's join, splits):
+    // the keyframes, which are in that time, do not apply
+    let foreign = mixed && starts.is_none();
     // split screen (the clips at the same time), not one after another
     let split = layout.filter(|l| l.mode != crate::spec::LayoutMode::Sequence);
     let clip_info = |i: usize| -> &MediaInfo { seg_src.get(i).copied().flatten().unwrap_or(info) };
@@ -1130,6 +1161,11 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         }
         r
     };
+    // the same ranges in the time the keyframes are in: the timeline's, with several files on it
+    let tsegs: Vec<(f64, f64)> = match starts {
+        Some(at) => segs.iter().zip(at).map(|((s, e), o)| (s + o, e + o)).collect(),
+        None => segs.clone(),
+    };
     let lens: Vec<f64> = segs.iter().map(|(s, e)| e - s).collect();
     let clip: f64 = match split.map(|l| l.length) {
         Some(crate::spec::SplitLength::Shortest) => lens.iter().cloned().fold(f64::INFINITY, f64::min),
@@ -1139,17 +1175,17 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     // a speed ramp: points in the file time of `input`, so only for ranges of it
     let ramp = if spec.speed_ramp.is_empty() || still.is_some() {
         None
-    } else if mixed {
+    } else if foreign {
         warnings.push("The speed ramp applies to one file, so it is not used when ranges come from other files.".into());
         None
     } else {
-        crate::ramp::Ramp::new(&spec.speed_ramp, &segs)
+        crate::ramp::Ramp::new(&spec.speed_ramp, &tsegs)
     };
     // with a ramp the constant speed is not used
     let speed = if ramp.is_some() { 1.0 } else { spec.speed };
     // rotation keyframes: source time of `input`, so only for ranges of it; Follow turns its own view
     let turning = rotation::active(spec.rotate as f64, &spec.rotate_points) && still.is_none() && layout.is_none() && {
-        if mixed {
+        if foreign {
             warnings.push("The rotation keyframes apply to one file, so they are not used when ranges come from other files.".into());
             false
         } else if !spec.zoom.is_empty() {
@@ -1203,6 +1239,8 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     // --- audio ---
     let gif = codec == Codec::Gif;
     let image = codec.is_image();
+    // no source sound at all; with several files on the timeline a silent one gives silence
+    let src_silent = if starts.is_some() { (0..segs.len()).all(|i| clip_info(i).audio.is_empty()) } else { info.audio.is_empty() };
     let audio = match spec.audio {
         Some(_) if image => {
             warnings.push(format!("{} has no sound, so audio is left out.", codec_label(codec)));
@@ -1214,9 +1252,9 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         }
         Some(a) => {
             // with music replacing it, the source's sound is not read
-            let replaced = spec.music.as_ref().filter(|m| !m.path.trim().is_empty()).is_some_and(|m| !m.mix || info.audio.is_empty());
-            // splits: each clip's own track (or silence) is used, see the graph
-            if !replaced && layout.is_none() && info.audio.get(a.track as usize).is_none() {
+            let replaced = spec.music.as_ref().filter(|m| !m.path.trim().is_empty()).is_some_and(|m| !m.mix || src_silent);
+            // splits, several files: each clip's own track (or silence) is used, see the graph
+            if !replaced && layout.is_none() && (starts.is_none() || src_silent) && info.audio.get(a.track as usize).is_none() {
                 return Err(format!("Audio track {} does not exist.", a.track));
             }
             if !a.bitrate_k.is_finite() || a.bitrate_k <= 0.0 {
@@ -1291,13 +1329,13 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     // crop is drawn on a video frame; a still picture is used whole
     // splits: the canvas is used as it is (crop and rotation belong to one file)
     // Follow's own view (zoom.rs window_filter): it moves over the whole picture, so no crop
-    let follow = spec.follow_window.filter(|f| !spec.zoom.is_empty() && still.is_none() && layout.is_none() && !mixed && f.w >= 2.0 && f.h >= 2.0);
+    let follow = spec.follow_window.filter(|f| !spec.zoom.is_empty() && still.is_none() && layout.is_none() && !foreign && f.w >= 2.0 && f.h >= 2.0);
     let crop = if still.is_some() || layout.is_some() || follow.is_some() { None } else { spec.crop };
     // rotation keyframes: the frame has the picture's shape at the first output frame
     let rotate = if layout.is_some() {
         0
     } else if turning {
-        let t0 = spec.rotate_from.or(segs.first().map(|s| s.0)).unwrap_or(0.0);
+        let t0 = spec.rotate_from.or(tsegs.first().map(|s| s.0)).unwrap_or(0.0);
         rotation::start_quarter(spec.rotate as f64, &spec.rotate_points, t0, v.fps)
     } else {
         spec.rotate
@@ -1317,7 +1355,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     }
     // a follow path (zoom points): the output is the size of the window it moves (the picture over
     // the zoom), not the whole picture enlarged (a 2.89x path on 2160x3840 planned 2160x3840)
-    let zoom_k = if spec.zoom.is_empty() || still.is_some() || layout.is_some() || mixed || follow.is_some() {
+    let zoom_k = if spec.zoom.is_empty() || still.is_some() || layout.is_some() || foreign || follow.is_some() {
         1.0
     } else {
         crate::zoom::clean(&spec.zoom).iter().map(|p| p.zoom).reduce(f64::min).unwrap_or(1.0).max(1.0)
@@ -1345,7 +1383,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         let f = fit_factor(fw, fh, spec.max_width, spec.max_height);
         g.out_w = even_down(fw as f64 * f);
         g.out_h = even_down(fh as f64 * f);
-        if mixed && (spec.fill || spec.background != crate::spec::Background::Black) {
+        if foreign && (spec.fill || spec.background != crate::spec::Background::Black) {
             warnings.push(format!(
                 "With ranges from other files every range is fitted into the {} canvas with black around it; Fill and the blurred background are not used.",
                 crate::canvas::label(&c)
@@ -1393,13 +1431,14 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     }
 
     // --- tonemap ---
-    let tonemap = spec.tonemap && v.hdr && {
+    let hdr = v.hdr || (starts.is_some() && (0..segs.len()).any(|i| clip_info(i).video.hdr));
+    let tonemap = spec.tonemap && hdr && {
         if !opts.zscale {
             warnings.push("Tone mapping needs the zscale filter, which this ffmpeg lacks. The picture stays HDR.".into());
         }
         opts.zscale
     };
-    if v.hdr && !spec.tonemap {
+    if hdr && !spec.tonemap {
         warnings.push("The source is HDR. Without tone mapping the colors look washed out on most screens.".into());
     }
 
@@ -1433,8 +1472,11 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     // <passlog>-stab<i>.trf) and the encode applies what it found. The
     // analysis sees the same frames as the encode up to the stabilizer: the
     // same -ss/-t and the filters before it (rebasing, deinterlacing).
+    let any_interlaced = (0..segs.len()).any(|i| clip_info(i).video.interlaced);
     let deint = |i: usize| match (layout.is_some(), seg_src[i]) {
         (true, _) => clip_info(i).video.interlaced,
+        // several files: the interlaced ones, or all of them when none says it is
+        _ if starts.is_some() => spec.deinterlace && (clip_info(i).video.interlaced || !any_interlaced),
         (false, Some(m)) => spec.deinterlace && m.video.interlaced,
         (false, None) => spec.deinterlace,
     };
@@ -1479,6 +1521,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
                     stabilize: Some(&detect),
                     tonemap: false,
                     anamorphic: false,
+                    fit: None,
                     crop: None,
                     rotate: 0,
                     mirror: false,
@@ -1512,6 +1555,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         stabilize: None,
         tonemap,
         anamorphic: v.anamorphic,
+        fit: None,
         crop: g.crop,
         // rotation keyframes turn and flip the joined picture (video_post)
         rotate: if turning { 0 } else { spec.rotate },
@@ -1531,10 +1575,77 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         w = g.rot_w,
         h = g.rot_h
     );
+    // several files on one timeline: every file is brought to the first one's frame and rate
+    // first; crop, rotation and the rest are then the same as for one file
+    let frame_fits: Vec<String> = (0..if starts.is_some() { segs.len() } else { 0 })
+        .map(|i| {
+            let c = &clip_info(i).video;
+            let same = (c.width, c.height) == (v.width, v.height);
+            let size = if same {
+                String::new()
+            } else if fills.get(i) == Some(&true) {
+                format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},", w = v.width, h = v.height)
+            } else {
+                format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,", w = v.width, h = v.height)
+            };
+            format!("{size}setsar=1,fps={},format=yuv420p", fmt_num(if v.fps > 0.0 { v.fps } else { 30.0 }))
+        })
+        .collect();
+    if starts.is_some() {
+        let mut named: Vec<&str> = Vec::new();
+        for i in 0..segs.len() {
+            let m = clip_info(i);
+            let c = &m.video;
+            let filled = fills.get(i) == Some(&true);
+            let differs = (c.width, c.height) != (v.width, v.height) || (c.fps - v.fps).abs() > 0.01;
+            if differs && !named.contains(&m.path.as_str()) {
+                named.push(&m.path);
+                if named.len() == 1 {
+                    warnings.push(format!(
+                        "{} is {}x{} at {} fps: it is {} the first clip's {}x{} at {} fps{}.",
+                        m.file_name,
+                        c.width,
+                        c.height,
+                        fmt_num((c.fps * 100.0).round() / 100.0),
+                        if filled { "zoomed to fill" } else { "fitted into" },
+                        v.width,
+                        v.height,
+                        fmt_num((v.fps * 100.0).round() / 100.0),
+                        if filled { "" } else { ", with bars where the shape differs" }
+                    ));
+                }
+            }
+        }
+        if named.len() > 1 {
+            if let Some(w) = warnings.last_mut() {
+                w.push_str(&match named.len() - 1 { 1 => " 1 more clip differs too.".to_string(), n => format!(" {n} more clips differ too.") });
+            }
+        }
+    }
     let seg_chains: Vec<String> = segs
         .iter()
         .enumerate()
         .map(|(i, (s, _))| {
+            if let Some(at) = starts {
+                let m = clip_info(i);
+                // subtitles in a file of their own are timed for the timeline; the first file's
+                // own track is timed for that file
+                let own_file = m.path == info.path || seg_src[i].is_none();
+                let embedded = subtitles.as_ref().is_some_and(|(_, si)| si.is_some());
+                return segment_chain(
+                    &SegmentFilters {
+                        stabilize: stab[i].as_deref(),
+                        deinterlace: deint(i),
+                        tonemap: tonemap && m.video.hdr,
+                        anamorphic: m.video.anamorphic,
+                        fit: Some(&frame_fits[i]),
+                        subtitles: subtitles.as_ref().filter(|_| own_file || !embedded),
+                        ..sf
+                    },
+                    if embedded { *s } else { *s + at[i] },
+                )
+                .join(",");
+            }
             let mut c = match seg_src[i] {
                 None => segment_chain(&SegmentFilters { stabilize: stab[i].as_deref(), ..sf }, *s),
                 Some(m) => segment_chain(
@@ -1560,7 +1671,8 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
             c.join(",")
         })
         .collect();
-    if mixed && spec.subs.is_some() && layout.is_none() {
+    let first_only = foreign || matches!(spec.subs, Some(SubsSel::Embedded { .. })) && seg_src.iter().any(|m| m.is_some());
+    if first_only && spec.subs.is_some() && layout.is_none() {
         warnings.push("Subtitles are burned in only on the ranges from the first file.".into());
     }
     // splits: one fragment per clip, from its input to [v{i}]: its own source
@@ -1685,31 +1797,31 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
     let zoom = if turning {
         let pic = g.crop.map_or((v.width, v.height), |c| (c.2, c.3));
         let frame = rotation::Frame {
-            segs: &segs,
+            segs: &tsegs,
             pic,
             quarter: rotate,
             ratio: canvas.map(|_| g.rot_w as f64 / g.rot_h.max(1) as f64),
             out: (g.out_w, g.out_h),
             fps: v.fps,
-            vfr: v.vfr,
+            vfr: v.vfr && starts.is_none(),
             mirror: spec.mirror,
             vflip: spec.vflip,
             fill: spec.fill,
             background: spec.background,
         };
         rotation::filter(spec.rotate as f64, &spec.rotate_points, &frame)
-    } else if canvas.is_some() && !mixed {
+    } else if canvas.is_some() && !foreign {
         // joined files are fitted into the canvas per range (`fit`)
         crate::canvas::filter(pic_frame.0, pic_frame.1, g.out_w, g.out_h, spec.fill, spec.background)
     } else if spec.zoom.is_empty() || still.is_some() || layout.is_some() {
         None
-    } else if mixed {
+    } else if foreign {
         warnings.push("The zoom applies to one file, so it is not used when ranges come from other files.".into());
         None
     } else if let Some(f) = follow {
-        crate::zoom::window_filter(&spec.zoom, &segs, f.w, f.h, pic_w, pic_h, (g.out_w, g.out_h), v.fps)
+        crate::zoom::window_filter(&spec.zoom, &tsegs, f.w, f.h, pic_w, pic_h, (g.out_w, g.out_h), v.fps)
     } else {
-        crate::zoom::filter(&spec.zoom, &segs, g.out_w, g.out_h, if v.fps > 0.0 { v.fps } else { 30.0 })
+        crate::zoom::filter(&spec.zoom, &tsegs, g.out_w, g.out_h, if v.fps > 0.0 { v.fps } else { 30.0 })
     };
     let vpost = video_post(&PostFilters {
         zoom,
@@ -1874,7 +1986,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
 
     // music: replaces the source's sound, or is mixed under it
     let music = spec.music.as_ref().filter(|m| !m.path.trim().is_empty() && audio.is_some());
-    let music_replaces = music.is_some_and(|m| !m.mix || info.audio.is_empty());
+    let music_replaces = music.is_some_and(|m| !m.mix || src_silent);
     if spec.music.is_some() && music.is_none() && !image && !boomerang {
         warnings.push("Music needs sound in the output: turn on the audio.".into());
     }
@@ -1896,6 +2008,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
             stabilize: None,
             tonemap: false,
             anamorphic: false,
+            fit: None,
             crop: None,
             subtitles: None,
             ..sf
@@ -1906,7 +2019,7 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
         format!("[{still_idx}:{}]{}[vj];", s.stream, c.join(","))
     });
     // a logo, music or picture is one more input, so it needs the filter_complex form
-    let multi = segs.len() > 1 || overlay.is_some() || music.is_some() || still.is_some();
+    let multi = segs.len() > 1 || starts.is_some() || overlay.is_some() || music.is_some() || still.is_some();
     let track = audio.map(|a| a.track);
     let build_pass = |pass: u32| -> Vec<String> {
         let with_audio = pass != 1 && audio.is_some();
@@ -2000,8 +2113,8 @@ pub fn build(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned
                         (Some(_), None) => (format!(",apad,atrim=duration={}", fmt_num(clip)), clip),
                         (None, _) => (String::new(), segs[i].1 - segs[i].0),
                     };
-                    // splits: every clip is a file of its own, the first one too
-                    let src_m = if layout.is_some() { Some(clip_info(i)) } else { seg_src[i] };
+                    // splits, several files: every clip is a file of its own, the first one too
+                    let src_m = if layout.is_some() || starts.is_some() { Some(clip_info(i)) } else { seg_src[i] };
                     match src_m {
                         Some(m) if m.audio.is_empty() => graph.push_str(&format!(
                             "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={},aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];",
@@ -2302,24 +2415,43 @@ fn build_copy(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planne
 /// Audio only: the chosen track of every range, joined, with speed,
 /// direction, loudness, volume and fades; no picture. Size mode sets the
 /// bitrate from the limit (8-320 kbps); quality mode uses the audio bitrate.
-fn build_audio(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Planned, String> {
+/// `starts`: see `build_on`; a file without sound then gives silence.
+fn build_audio(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts, starts: Option<&[f64]>) -> Result<Planned, String> {
     if !spec.codec.is_audio() {
         return Err("Audio-only output needs Opus, MP3 or AAC.".into());
     }
     let au = spec.audio.ok_or("Audio only needs an audio track. Choose one in the Audio group.")?;
-    if info.audio.get(au.track as usize).is_none() {
+    // several files: the file of each range
+    let files: Vec<&MediaInfo> = match starts {
+        None => Vec::new(),
+        Some(_) => spec
+            .segment_sources
+            .iter()
+            .map(|p| match p.as_deref().filter(|p| *p != spec.input) {
+                None => Ok(info),
+                Some(p) => opts.sources.and_then(|m| m.get(p)).ok_or(format!("{p} was not read. Open it again.")),
+            })
+            .collect::<Result<_, String>>()?,
+    };
+    let any_sound = files.iter().any(|m| !m.audio.is_empty());
+    if !any_sound && info.audio.get(au.track as usize).is_none() {
         return Err(if info.audio.is_empty() { "The source has no audio.".into() } else { format!("Audio track {} does not exist.", au.track) });
     }
     if !spec.speed.is_finite() || spec.speed <= 0.0 {
         return Err("Speed must be greater than 0.".into());
     }
-    let segs = resolve_segments(&spec.segments, info.duration)?;
+    // (the ranges of several files are already inside their files)
+    let segs = resolve_segments(&spec.segments, if starts.is_some() { 0.0 } else { info.duration })?;
+    let tsegs: Vec<(f64, f64)> = match starts {
+        Some(at) => segs.iter().zip(at).map(|((s, e), o)| (s + o, e + o)).collect(),
+        None => segs.clone(),
+    };
     let clip: f64 = segs.iter().map(|(s, e)| e - s).sum();
     let mut warnings = Vec::new();
     if spec.playback == Playback::Boomerang {
         warnings.push("Boomerang applies to the picture only; the sound plays forward.".into());
     }
-    let ramp = crate::ramp::Ramp::new(&spec.speed_ramp, &segs);
+    let ramp = crate::ramp::Ramp::new(&spec.speed_ramp, &tsegs);
     let speed = if ramp.is_some() { 1.0 } else { spec.speed };
     let duration_out = ramp.as_ref().map_or(clip / speed, |r| r.duration());
     let kbps = match spec.rate {
@@ -2358,21 +2490,32 @@ fn build_audio(spec: &EncodeSpec, info: &MediaInfo, opts: &Opts) -> Result<Plann
         push(&mut a, &["-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]);
     }
     push(&mut a, &["-y"]);
-    for (s, e) in &segs {
+    for (i, (s, e)) in segs.iter().enumerate() {
         if *s > 0.0 {
             push(&mut a, &["-ss", &fmt_num(*s)]);
         }
-        push(&mut a, &["-t", &fmt_num(e - s), "-i", &spec.input]);
+        push(&mut a, &["-t", &fmt_num(e - s), "-i", files.get(i).map_or(spec.input.as_str(), |m| m.path.as_str())]);
     }
     let t = au.track;
-    if segs.len() == 1 {
+    if segs.len() == 1 && starts.is_none() {
         push(&mut a, &["-map", &format!("0:a:{t}")]);
         let af = if apost.is_empty() { "asetpts=PTS-STARTPTS".to_string() } else { format!("asetpts=PTS-STARTPTS,{apost}") };
         push(&mut a, &["-af", &af]);
     } else {
         let mut g = String::new();
-        for i in 0..segs.len() {
-            g.push_str(&format!("[{i}:a:{t}]asetpts=PTS-STARTPTS[a{i}];"));
+        for (i, (s, e)) in segs.iter().enumerate() {
+            // several files: one sample format and layout for concat, each range exactly its length
+            g.push_str(&match files.get(i) {
+                None => format!("[{i}:a:{t}]asetpts=PTS-STARTPTS[a{i}];"),
+                Some(m) if m.audio.is_empty() => format!(
+                    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={},aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];",
+                    fmt_num(e - s)
+                ),
+                Some(m) => {
+                    let ft = if (t as usize) < m.audio.len() { t } else { 0 };
+                    format!("[{i}:a:{ft}]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={}[a{i}];", fmt_num(e - s))
+                }
+            });
         }
         for i in 0..segs.len() {
             g.push_str(&format!("[a{i}]"));
@@ -2507,6 +2650,7 @@ mod tests {
             caption: None,
             music: None,
             segment_sources: vec![],
+            clips: vec![],
             layout: None,
             overlay: None,
             subs_delay: 0.0,
@@ -2591,6 +2735,7 @@ mod tests {
             stabilize: None,
             tonemap: false,
             anamorphic: false,
+            fit: None,
             crop: Some((0, 0, 640, 720)),
             rotate: 180,
             mirror: true,
@@ -2877,6 +3022,66 @@ mod tests {
         assert!(s.contains("force_original_aspect_ratio=decrease,pad="), "{s}");
         assert!(s.contains("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=3"), "{s}");
         assert!((p.duration_out - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timeline_of_two_files() {
+        let mut sp = spec(Rate::Crf { crf: 30.0, max_bitrate_k: None });
+        let mut other = media();
+        other.path = "b.mp4".into();
+        other.duration = 3.0;
+        other.audio.clear();
+        other.video.width = 320;
+        other.video.height = 240;
+        sp.clips = vec![crate::spec::Clip { path: "in.mp4".into(), duration: 60.0, fill: false }, crate::spec::Clip { path: "b.mp4".into(), duration: 3.0, fill: false }];
+        // the last second of the first file and the first two of the second
+        sp.segments = vec![Segment { start: 59.0, end: 62.0 }];
+        sp.crop = Some(Crop { x: 100.0, y: 0.0, w: 640.0, h: 720.0 });
+        sp.rotate = 90;
+        sp.speed_ramp = vec![crate::spec::SpeedPoint { t: 60.0, speed: 1.0 }, crate::spec::SpeedPoint { t: 62.0, speed: 2.0 }];
+        let mut m = std::collections::HashMap::new();
+        m.insert("b.mp4".to_string(), other);
+        let o = Opts { sources: Some(&m), ..opts() };
+        let info = crate::clips::info(&sp, media());
+        assert!((info.duration - 63.0).abs() < 1e-9);
+        let p = build(&sp, &info, &o).unwrap();
+        let s = strs(&p.passes[0]).join(" ");
+        assert!(s.contains("-i in.mp4") && s.contains("-i b.mp4"), "{s}");
+        // the second file is fitted to the first one's frame, then cropped and turned like it
+        assert!(s.contains("pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,crop=640:720:100:0,transpose=clock[v1]"), "{s}");
+        assert!(s.contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1"), "{s}");
+        assert!(s.contains("anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=2"), "{s}");
+        assert_eq!((p.out_width, p.out_height), (720, 640));
+        // the ramp is in timeline time: only the second file speeds up
+        assert!(p.duration_out > 2.0 && p.duration_out < 3.0, "{}", p.duration_out);
+        assert!(!p.warnings.iter().any(|w| w.contains("one file")), "{:?}", p.warnings);
+
+        // zoomed to fill the frame instead of fitted with bars
+        sp.clips[1].fill = true;
+        let s = strs(&build(&sp, &info, &o).unwrap().passes[0]).join(" ");
+        assert!(s.contains("scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1") && !s.contains("pad="), "{s}");
+
+        // only the second file: still its own input and stream
+        sp.segments = vec![Segment { start: 60.5, end: 61.5 }];
+        let p = build(&sp, &info, &o).unwrap();
+        assert!(!strs(&p.passes[0]).join(" ").contains("-i in.mp4"));
+        // a copy takes one range of one file
+        sp.stream_copy = true;
+        sp.container = Container::Mp4;
+        sp.audio = None;
+        let s = strs(&build(&sp, &info, &o).unwrap().passes[0]).join(" ");
+        assert!(s.contains("-ss 0.5 -t 1 -i b.mp4"), "{s}");
+        sp.segments.clear();
+        assert!(build(&sp, &info, &o).is_err());
+        // sound only: silence for the file without sound
+        sp.stream_copy = false;
+        sp.container = Container::Audio;
+        sp.codec = Codec::Opus;
+        sp.speed_ramp.clear();
+        sp.audio = Some(AudioSel { track: 0, bitrate_k: 64.0, volume_db: 0.0, normalize: false });
+        let p = build(&sp, &info, &o).unwrap();
+        assert!(strs(&p.passes[0]).join(" ").contains("concat=n=2:v=0:a=1"));
+        assert!((p.duration_out - 63.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3272,6 +3477,7 @@ mod tests {
         sp.adjust = Some(crate::spec::Adjust::default());
         sp.layout = Some(test_layout(crate::spec::LayoutMode::Columns));
         sp.canvas = Some(crate::spec::Canvas { w: 9, h: 16, exact: false });
+        sp.clips = vec![crate::spec::Clip { path: "in.mp4".into(), duration: 60.0, fill: false }];
         check("encode_spec.json", serde_json::to_value(&sp).unwrap());
         check("media_info.json", serde_json::to_value(media()).unwrap());
         check("settings.json", serde_json::to_value(crate::spec::Settings::default()).unwrap());

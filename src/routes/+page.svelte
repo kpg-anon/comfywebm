@@ -130,6 +130,13 @@
   let batchView = $state<HTMLDivElement>();
   let splitsView = $state<HTMLDivElement>();
 
+  /** Is a drag position over the timeline? Files dropped there are added to it. */
+  function overTimeline(p: { x: number; y: number }): boolean {
+    const el = app.view === "editor" && app.media && !app.audioOnly ? document.querySelector('[data-drop="clips"]') : null;
+    const r = el?.getBoundingClientRect();
+    const [x, y] = [p.x / devicePixelRatio, p.y / devicePixelRatio];
+    return !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  }
   /** Is a drag position (physical pixels, from Tauri) over the drop target of the shown view? */
   function overPreview(p: { x: number; y: number }): boolean {
     const el = app.view === "queue" ? queueView : app.view === "batch" ? batchView : app.view === "splits" ? splitsView : preview;
@@ -161,7 +168,7 @@
     );
     keep(
       ipc.onTrackProgress((p) => {
-        if (app.following !== null && p.path === app.media?.path) app.following = Math.min(1, Math.max(0, p.fraction));
+        if (app.following !== null && p.path === app.workPath) app.following = Math.min(1, Math.max(0, p.fraction));
       }),
     );
     keep(
@@ -171,20 +178,23 @@
     );
     keep(
       ipc.onCutsProgress((p) => {
-        if (app.findingCuts && p.path === app.media?.path) app.cutsFraction = Math.min(1, Math.max(0, p.fraction));
+        if (app.findingCuts && p.path === app.workPath) app.cutsProgress(p.fraction);
       }),
     );
     // Drag-and-drop through Tauri: the browser's own drop event has no file paths.
     keep(
       getCurrentWebview().onDragDropEvent((e) => {
         const p = e.payload;
-        if (p.type === "enter" || p.type === "over") app.dragging = overPreview(p.position);
-        else if (p.type === "leave") app.dragging = false;
+        if (p.type === "enter" || p.type === "over") {
+          app.dragging = overPreview(p.position);
+          app.draggingClips = overTimeline(p.position);
+        } else if (p.type === "leave") app.dragging = app.draggingClips = false;
         else if (p.type === "drop") {
-          app.dragging = false;
-          if (p.paths.length && overPreview(p.position)) {
-            // the batch view collects files (and folders); elsewhere one file
-            // opens in the editor and several become queue jobs
+          app.dragging = app.draggingClips = false;
+          if (p.paths.length && overTimeline(p.position)) void app.addClips(p.paths);
+          else if (p.paths.length && overPreview(p.position)) {
+            // the batch view collects files (and folders); on the queue several files become
+            // a job each; elsewhere they open in the editor, one or a timeline of several
             if (app.view === "batch") void batch.addPaths(p.paths);
             else if (app.view === "splits") void splits.addPaths(p.paths);
             else {
@@ -320,7 +330,7 @@
         <span class="fname">{app.media.fileName}</span>
         <button class="btn small icon closefile" title="Close the file and go back to the start page with the recent files (Ctrl+W). Its edit is kept for when you open it again." aria-label="Close the file" onclick={() => app.closeFile()}><Icon name="x" size={12} /></button>
         <span class="mono muted">
-          {#if app.media.audioOnly}sound · {app.media.audio[0]?.codec ?? ""}{:else}{app.media.video.width}x{app.media.video.height} · {Math.round(app.media.video.fps * 100) / 100} fps · {app.media.video.codec}{/if}
+          {#if app.media.audioOnly}sound · {app.media.audio[0]?.codec ?? ""}{:else}{app.media.video.width}x{app.media.video.height} · {Math.round(app.media.video.fps * 100) / 100} fps · {app.multi ? `${app.clips.length} clips` : app.media.video.codec}{/if}
           · {fmtBytes(app.media.sizeBytes)}{app.media.video.interlaced ? " · interlaced" : ""}
         </span>
       </span>

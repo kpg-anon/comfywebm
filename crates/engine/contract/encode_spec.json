@@ -23,6 +23,13 @@
     "w": 9
   },
   "caption": null,
+  "clips": [
+    {
+      "duration": 60.0,
+      "fill": false,
+      "path": "in.mp4"
+    }
+  ],
   "codec": "vp9",
   "container": "webm",
   "cover": null,

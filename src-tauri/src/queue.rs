@@ -398,7 +398,7 @@ fn run_one(app: &AppHandle, queue: &Queue, job: Job, cancel: &Cancel) {
     let state = app.state::<AppState>();
     let prepared = (|| -> Result<_, String> {
         let ffmpeg = state.ffmpeg()?;
-        let info = state.media(&job.spec.input)?;
+        let info = state.source(&job.spec)?;
         // read now, so a change to the output folder applies to jobs not yet started
         let settings = state.settings();
         // out height for the {height} token; the paths here are not used

@@ -7,6 +7,7 @@ import * as zoomMath from "./zoom";
 import { siteOf, refusal } from "./sites";
 import * as ramp from "./ramp";
 import * as rot from "./rotation";
+import { fitIn, indexAt, joinedInfo, lens, orderFor, remapPoints, remapSegments, remapTime, startsOf, type TimelineClip } from "./clips";
 import { AUDIO_LABEL, BUILTIN_PRESETS, CODECS_BY_CONTAINER, CRF_RANGE, audioCodecFor } from "./presets";
 import { fitRatio, fromView, isFull, move, ratioOf, round, toView, viewSize, type AspectLock, type View as Turn } from "./crop";
 import * as seg from "./segments";
@@ -157,8 +158,10 @@ export type Toast = {
 /** Display refresh rates offered for the motion check. */
 export const REFRESH_RATES = [50, 60, 75, 90, 100, 120, 144, 165, 240];
 
-/** One undo step: ranges, output order, selected range, crop, rotation, flips, adjustments. */
+/** One undo step: the files on the timeline (their ids), ranges, output order, selected range, crop, rotation, flips, adjustments. */
 type EditSnap = {
+  clips: number[];
+  filled: number[];
   segments: Segment[];
   order: number[] | null;
   sel: number;
@@ -280,12 +283,50 @@ class AppState {
   /** The preview copy holds the source's own streams (full resolution). */
   proxyRemuxed = $state(false);
   proxyFraction = $state<number | null>(null); // non-null while a proxy is being made
+
+  // ---------- several files on the timeline ----------
+
+  /** The files on the timeline, one after another, when there are two or more; empty with one
+   *  file. `media` then describes them as one source, and every time is timeline time. */
+  clips = $state.raw<TimelineClip[]>([]);
+  multi = $derived(this.clips.length > 1);
+  /** ids of the clips zoomed to fill the first one's frame; the others are fitted, with bars */
+  filled = $state<number[]>([]);
+  /** what added clips start with: the last choice of Fill frame (remembered) */
+  private fillNew = load<boolean>("fillClips") === true;
+  /** the clips of another shape than the first: fitted, they have bars */
+  oddClips = $derived.by((): number[] => {
+    const v = this.clips[0]?.info.video;
+    return v ? this.clips.filter((c) => Math.abs((c.info.video.width * v.height) / Math.max(1, c.info.video.height * v.width) - 1) > 0.0005).map((c) => c.id) : [];
+  });
+  allFilled = $derived(this.oddClips.length > 0 && this.oddClips.every((id) => this.filled.includes(id)));
+  clipStarts = $derived(startsOf(lens(this.clips)));
+  /** the file at the playhead: its player is `video` (with one file, just that player's id) */
+  clipId = $state(0);
+  /** the player whose picture shows: the last one until the next has its frame ready */
+  shownId = $state(0);
+  clipIndex = $derived(this.clips.findIndex((c) => c.id === this.clipId));
+  /** where the file at the playhead starts on the timeline */
+  clipOff = $derived(this.multi ? (this.clipStarts[this.clipIndex] ?? 0) : 0);
+  /** the clip whose preview copy is being made */
+  proxyFor = $state<number | null>(null);
+  /** every mounted player, by clip id (Player.svelte) */
+  els = new Map<number, HTMLVideoElement>();
+  /** every file that was on this timeline, for undo */
+  private clipPool = new Map<number, TimelineClip>();
+  private nextClipId = 1;
+  /** start the player at the playhead as soon as it can play */
+  private playWhenReady = false;
+  /** the file being tracked or searched for cuts, whose progress events count */
+  workPath: string | null = null;
   busy = $state<string | null>(null);
   error = $state<string | null>(null);
   dragging = $state(false);
+  /** files are dragged over the timeline */
+  draggingClips = $state(false);
 
   // playback; the <video> element registers itself here
-  video: HTMLVideoElement | null = null;
+  video = $state.raw<HTMLVideoElement | null>(null);
   current = $state(0);
   paused = $state(true);
   loop = $state(false);
@@ -566,6 +607,24 @@ class AppState {
   });
   reordered = $derived(this.outSegments.some((s, i) => s !== this.segments[i]));
   selSeg = $derived<Segment | null>(this.segments[this.sel] ?? null);
+  /** the range that plays after the one at the playhead (Play edit), or null */
+  private nextRange = $derived.by((): number | null => {
+    const list = this.outSegments;
+    if (!this.multi || !this.playEdit || !list.length) return null;
+    const i = list.findIndex((s) => this.current >= s.start - 1e-6 && this.current < s.end - 1e-6);
+    return list[(i + 1) % list.length].start;
+  });
+  /** The players to have ready: the file at the playhead, its neighbours, and the next one to play. */
+  players = $derived.by((): { id: number; src: string }[] => {
+    if (!this.multi) return this.videoSrc ? [{ id: this.clipId, src: this.videoSrc }] : [];
+    const i = this.clipIndex;
+    const next = this.nextRange === null ? i : indexAt(lens(this.clips), this.nextRange);
+    // in id order, whatever the timeline's: moving a <video> in the page stops it
+    return this.clips
+      .filter((c, k) => Math.abs(k - i) <= 1 || k === next || c.id === this.shownId)
+      .sort((a, b) => a.id - b.id)
+      .map((c) => ({ id: c.id, src: c.src }));
+  });
   /** The selected range, or the whole file. */
   start = $derived(this.selSeg?.start ?? 0);
   end = $derived(this.selSeg?.end ?? this.duration);
@@ -674,6 +733,8 @@ class AppState {
         w.push(`Stabilize is set to Gyroflow (Settings > Tools), but Gyroflow is not installed, so ${this.stabFallback === "vidstab" ? "vid.stab" : "deshake"} is used.`);
       if (this.smoothSlowmo && this.settings.interpMethod === "rife" && this.rifeInstalled === false)
         w.push("Interpolation is set to RIFE (Settings > Tools), but RIFE is not installed; the encode will stop with an error. Install it there, or choose the built-in method.");
+      if (this.multi && this.smoothSlowmo && this.settings.interpMethod === "rife") w.push("RIFE works on one file; with several clips on the timeline the built-in interpolation is used.");
+      if (this.multi && this.stabilize && this.stabMethod === "gyroflow") w.push(`Gyroflow works on one file; with several clips on the timeline ${this.stabFallback === "vidstab" ? "vid.stab" : "deshake"} is used.`);
     }
     const p = this.preset;
     if (this.media && p?.maxDuration && this.outLen > p.maxDuration + 1e-6)
@@ -713,6 +774,7 @@ class AppState {
     const audioOk = (this.audioOn && m.audio.some((a) => a.track === track)) || (!!music && (this.audioOn || !m.audio.length));
     return {
       input: m.path,
+      clips: own && this.multi ? this.clips.map((c) => ({ path: c.path, duration: c.info.duration, fill: this.filled.includes(c.id) })) : [],
       segments: segments.map((s) => ({ start: s.start, end: s.end })),
       crop: own ? this.jobCrop : null,
       rotate: this.rotate,
@@ -737,7 +799,8 @@ class AppState {
       deinterlace: own ? this.deinterlace : m.video.interlaced,
       denoise: this.denoise,
       stabilize: this.stabilize,
-      stabMethod: this.stabMethod,
+      // Gyroflow steadies one file
+      stabMethod: own && this.multi && this.stabMethod === "gyroflow" ? this.stabFallback : this.stabMethod,
       smoothSlowmo: this.smoothSlowmo,
       interpMethod: this.settings.interpMethod ?? "minterpolate",
       tonemap: own ? this.tonemap : m.video.hdr && !!this.tools?.filters.zscale,
@@ -791,18 +854,22 @@ class AppState {
 
   /** The edit state as text; a change in it is an edit. The selection alone is not. */
   editKey(): string {
-    return JSON.stringify([this.segments, this.order, this.crop, this.rotate, this.mirror, this.vflip, this.adjust, this.speedRamp, this.zoomPoints, this.zoomLevel, this.rotatePoints]);
+    return JSON.stringify([this.fileIds, this.filled, this.segments, this.order, this.crop, this.rotate, this.mirror, this.vflip, this.adjust, this.speedRamp, this.zoomPoints, this.zoomLevel, this.rotatePoints]);
+  }
+
+  private get fileIds(): number[] {
+    return this.multi ? this.clips.map((c) => c.id) : [this.clipId];
   }
 
   private snap(): EditSnap {
     const { segments, order, sel, crop, rotate, mirror, vflip, adjust, speedRamp, rotatePoints } = this;
     const zoom = this.zoomPoints;
     const zoomLevel = this.zoomLevel;
-    return $state.snapshot({ segments, order, sel, crop, rotate, mirror, vflip, adjust, speedRamp, rotatePoints, zoom, zoomLevel }) as EditSnap;
+    return $state.snapshot({ clips: this.fileIds, filled: this.filled, segments, order, sel, crop, rotate, mirror, vflip, adjust, speedRamp, rotatePoints, zoom, zoomLevel }) as EditSnap;
   }
 
   private static key(s: EditSnap): string {
-    return JSON.stringify([s.segments, s.order, s.crop, s.rotate, s.mirror, s.vflip, s.adjust, s.speedRamp, s.zoom, s.zoomLevel, s.rotatePoints]);
+    return JSON.stringify([s.clips, s.filled, s.segments, s.order, s.crop, s.rotate, s.mirror, s.vflip, s.adjust, s.speedRamp, s.zoom, s.zoomLevel, s.rotatePoints]);
   }
 
   /**
@@ -877,6 +944,10 @@ class AppState {
 
   private restore(s: EditSnap) {
     this.restoring = true;
+    const files = s.clips.map((id) => this.clipPool.get(id)).filter((c): c is TimelineClip => !!c);
+    const moved = JSON.stringify(s.clips) !== JSON.stringify(this.fileIds) && files.length > 0;
+    if (moved) this.setFiles(files);
+    this.filled = s.filled ?? [];
     this.segments = s.segments;
     this.order = s.order;
     this.sel = Math.min(s.sel, s.segments.length - 1);
@@ -889,6 +960,7 @@ class AppState {
     this.rotatePoints = s.rotatePoints ?? [];
     this.zoomPoints = s.zoom ?? [];
     this.zoomLevel = s.zoomLevel ?? 1;
+    if (moved) this.seek(Math.min(this.current, this.duration));
   }
 
   undo() {
@@ -1138,7 +1210,8 @@ class AppState {
   /** The edit and own settings of the last 40 files, so reopening a file brings them back. */
   private saveEditMemory(s: EditSnap) {
     const m = this.media;
-    if (!m) return;
+    // the memory is one file's own; an edit of several files is not kept in it
+    if (!m || this.multi) return;
     const key = AppState.editMemoryKey(m);
     const all = (load<Record<string, EditMemory>>("edits") ?? {}) as Record<string, EditMemory>;
     const opts = this.fileOptionsChanged(m) ? this.fileOptions() : undefined;
@@ -1180,6 +1253,7 @@ class AppState {
     this.fullView = false;
     this.openSeq++; // a probe still running for this file is ignored
     this.media = null;
+    this.forgetClips();
     this.videoSrc = null;
     this.usingProxy = false;
     this.proxyFraction = null;
@@ -1221,6 +1295,7 @@ class AppState {
       const info = await ipc.probe(path);
       if (seq !== this.openSeq) return false;
       this.video?.pause();
+      this.forgetClips();
       this.media = info;
       this.usingProxy = false;
       this.proxyFraction = null;
@@ -1361,7 +1436,8 @@ class AppState {
     }
   }
 
-  /** One path opens it; several add one whole-file job each with the current settings. */
+  /** One path opens it; several go on the timeline one after another, in name order. With the
+   *  Queue shown they become one whole-file job each, with the current settings. */
   async openPaths(paths: string[]) {
     if (paths.length === 1) {
       await this.open(paths[0]);
@@ -1369,6 +1445,18 @@ class AppState {
     }
     if (!paths.length) return;
     this.error = null;
+    if (this.view !== "queue") {
+      const seq = ++this.openSeq;
+      const { infos, failed } = await this.readClips(paths);
+      if (seq !== this.openSeq) return;
+      if (infos.length) {
+        this.setView("editor");
+        if (infos.length === 1) await this.open(infos[0].path);
+        else await this.openFiles(infos);
+      }
+      if (failed.length) this.error = `Some files were not opened:\n${failed.join("\n")}`;
+      return;
+    }
     const specs: EncodeSpec[] = [];
     const failed: string[] = [];
     for (let i = 0; i < paths.length; i++) {
@@ -1393,8 +1481,274 @@ class AppState {
     if (failed.length) this.error = `Some files were not added:\n${failed.join("\n")}`;
   }
 
+  /** Reads files for the timeline, in name order (clip 2 before clip 10). */
+  private async readClips(paths: string[]): Promise<{ infos: MediaInfo[]; failed: string[] }> {
+    const name = (p: string) => p.split(/[\\/]/).pop() ?? p;
+    const sorted = [...paths].sort((a, b) => name(a).localeCompare(name(b), undefined, { numeric: true, sensitivity: "base" }));
+    const infos: MediaInfo[] = [];
+    const failed: string[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      this.busy = `Reading file ${i + 1} of ${sorted.length}...`;
+      try {
+        const m = await ipc.probe(sorted[i]);
+        if (m.audioOnly) failed.push(`${m.fileName}: it has no video. Add sound with Basic > Audio > Music.`);
+        else if (m.still) failed.push(`${m.fileName}: pictures cannot go on the timeline. Splits > One after another joins pictures and videos.`);
+        else if (!(m.duration > 0)) failed.push(`${m.fileName}: its length is not known.`);
+        else infos.push(m);
+      } catch (e) {
+        failed.push(`${name(sorted[i])}: ${ipc.errText(e)}`);
+      }
+    }
+    this.busy = null;
+    return { infos, failed };
+  }
+
+  /** Opens files that were read as one timeline. */
+  private async openFiles(infos: MediaInfo[]) {
+    if (!(await this.open(infos[0].path, false))) return;
+    this.appendClips(infos.slice(1));
+    this.steps = [{ snap: this.snap(), label: `Opened ${infos.length} files`, time: Date.now() }];
+    this.at = 0;
+    this.nextLabel = null;
+  }
+
+  /** The timeline's Add clips button, and files dropped on the timeline: they go after the ones there. */
+  async addClips(paths: string[]) {
+    if (!paths.length) return;
+    if (!this.media || this.audioOnly) return this.openPaths(paths);
+    if (this.batchEdit) {
+      this.toast({ kind: "info", title: "Not added", text: "This is one file of the batch. Save it to the batch or cancel first.", path: null });
+      return;
+    }
+    const seq = this.openSeq;
+    const { infos, failed } = await this.readClips(paths);
+    if (seq !== this.openSeq || !this.media) return;
+    if (infos.length) {
+      this.noteEdit();
+      this.appendClips(infos);
+      this.nextLabel = infos.length === 1 ? `Added ${infos[0].fileName}` : `Added ${infos.length} clips`;
+    }
+    this.error = failed.length ? `Some files were not added:\n${failed.join("\n")}` : null;
+  }
+
+  /** The files on the timeline, also with one. */
+  private get files(): TimelineClip[] {
+    if (this.multi) return this.clips;
+    if (!this.media || !this.videoSrc) return [];
+    const proxy = this.usingProxy ? (this.proxyRemuxed ? "copy" : "480p") : "";
+    return [{ id: this.clipId, path: this.media.path, info: $state.snapshot(this.media) as MediaInfo, src: this.videoSrc, proxy }];
+  }
+
+  private forgetClips() {
+    this.clips = [];
+    this.clipPool.clear();
+    this.filled = [];
+    this.shownId = this.clipId;
+    this.playWhenReady = false;
+    this.workPath = null;
+  }
+
+  /** Puts these files on the timeline; the times of the edit are the caller's. */
+  private setFiles(next: TimelineClip[]) {
+    const [w, h, sound] = [this.srcW, this.srcH, !!this.media?.audio.length];
+    for (const c of [...this.files, ...next]) this.clipPool.set(c.id, c);
+    this.clips = next.length > 1 ? next : [];
+    this.media = next.length > 1 ? joinedInfo(next) : next[0].info;
+    const now = next.find((c) => c.id === this.clipId);
+    if (!now) this.enterClip(next[0]);
+    else if (next.length === 1) this.shownId = now.id;
+    // the crop is drawn on the first file's picture
+    if (this.crop && w && h && (w !== this.srcW || h !== this.srcH)) {
+      const k = this.srcW / w;
+      if (Math.abs(this.srcH / h - k) < 0.01) this.crop = round({ x: this.crop.x * k, y: this.crop.y * k, w: this.crop.w * k, h: this.crop.h * k }, this.srcW, this.srcH);
+      else {
+        this.crop = null;
+        this.toast({ kind: "info", title: "The crop was removed", text: "The first clip now has another shape, and the crop was drawn on the old one. Ctrl+Z brings it back.", path: null });
+      }
+    }
+    const audio = this.media.audio;
+    if (!audio.some((a) => a.track === this.audioTrack)) this.audioTrack = audio[0]?.track ?? 0;
+    if (!audio.length) this.audioOn = false;
+    else if (!sound) this.audioOn = this.preset ? this.preset.audioBitrateK !== null : true;
+  }
+
+  /** Changes the files on the timeline; ranges, keyframes, cuts and the playhead stay with theirs. */
+  private changeFiles(next: TimelineClip[]) {
+    const [from, to] = [lens(this.files), lens(next)];
+    const selId = this.selSeg?.id;
+    const at = remapTime(this.current, from, to);
+    const segments = remapSegments($state.snapshot(this.segments) as Segment[], from, to);
+    for (const s of segments) if (s.id === undefined) s.id = this.nextSegId++;
+    const cuts = this.cuts;
+    this.setFiles(next);
+    this.segments = segments;
+    if (this.order) this.order = this.order.filter((id) => segments.some((s) => s.id === id));
+    this.sel = segments.length ? Math.max(0, segments.findIndex((s) => s.id === selId)) : -1;
+    this.speedRamp = remapPoints($state.snapshot(this.speedRamp) as SpeedPoint[], from, to);
+    this.rotatePoints = remapPoints($state.snapshot(this.rotatePoints) as RotatePoint[], from, to);
+    this.zoomPoints = remapPoints($state.snapshot(this.zoomPoints) as ZoomPoint[], from, to);
+    this.rotateSel = null;
+    this.followSel = [];
+    this.cuts = cuts && remapPoints(cuts.map((t) => ({ t })), from, to).map((c) => c.t);
+    this.seek(at ?? Math.min(this.current, this.duration));
+  }
+
+  /** Files after the last one, each with a range over all of it, so its ends can be dragged
+   *  to trim it and the Output strip can reorder it. */
+  private appendClips(infos: MediaInfo[]) {
+    const had = this.files;
+    if (!had.length) return;
+    const fresh = infos.map((info): TimelineClip => ({ id: this.nextClipId++, path: info.path, info, src: convertFileSrc(info.path), proxy: "" }));
+    for (const c of fresh) if (c.id === this.clipId) c.id = this.nextClipId++;
+    // several files without ranges: all of the timeline is the output, the new ones too
+    const ranges = this.hasRange || !this.multi;
+    if (ranges && !this.hasRange) this.segments = [{ start: 0, end: this.duration, id: this.nextSegId++ }];
+    let at = this.duration;
+    this.changeFiles([...had, ...fresh]);
+    if (this.fillNew) this.filled = [...new Set([...this.filled, ...this.clips.map((c) => c.id)])];
+    if (ranges)
+      for (const c of fresh) {
+        this.segments.push({ start: at, end: at + c.info.duration, id: this.nextSegId++ });
+        at += c.info.duration;
+      }
+    if (this.sel < 0 && this.segments.length) this.sel = 0;
+    if (!this.loopTouched) this.loop = true;
+    // Play then plays the output: the ranges one after another
+    this.playEdit = this.segments.length > 0;
+    if (infos.some((m) => m.video.interlaced)) this.deinterlace = true;
+    if (infos.some((m) => m.video.hdr) && this.tools?.filters.zscale) this.tonemap = true;
+  }
+
+  /** Clip row: the file at position `from` goes to position `to`. */
+  moveClip(from: number, to: number) {
+    const c = this.clips[from];
+    if (!c || from === to || to < 0 || to >= this.clips.length) return;
+    this.noteEdit();
+    const next = this.clips.filter((x) => x !== c);
+    next.splice(to, 0, c);
+    // the output follows the clips, also when its ranges were put in an order of their own
+    this.order = null;
+    this.changeFiles(next);
+    this.nextLabel = `Moved ${c.info.fileName} to place ${to + 1}`;
+  }
+
+  /** Fill frame: every clip zoomed to fill the first one's frame, or fitted whole. Clips added later follow. */
+  fillAll(on: boolean) {
+    this.noteEdit();
+    this.filled = on ? this.clips.map((c) => c.id) : [];
+    this.fillNew = on;
+    save("fillClips", on);
+    this.nextLabel = on ? "Clips fill the frame" : "Clips fitted whole";
+  }
+
+  /** Clip row: one clip zoomed to fill the frame, or fitted whole. */
+  toggleFill(id: number) {
+    this.noteEdit();
+    const on = !this.filled.includes(id);
+    this.filled = on ? [...this.filled, id] : this.filled.filter((x) => x !== id);
+    const name = this.clips.find((c) => c.id === id)?.info.fileName ?? "Clip";
+    this.nextLabel = on ? `${name} fills the frame` : `${name} fitted whole`;
+  }
+
+  /** Clip row: take a file off the timeline. */
+  removeClip(i: number) {
+    const c = this.clips[i];
+    if (!c) return;
+    this.noteEdit();
+    this.changeFiles(this.clips.filter((x) => x !== c));
+    // one file left, whole: as if it had been opened alone
+    const s = this.segments[0];
+    if (!this.multi && this.segments.length === 1 && s.start < 0.01 && s.end > this.duration - 0.01) this.clearRanges();
+    if (!this.multi) this.playEdit = false;
+    this.nextLabel = `Removed ${c.info.fileName}`;
+  }
+
+  /** The file at timeline time t: its place, and where its picture lies in the timeline's frame. */
+  fileAt(t: number) {
+    const m = this.media;
+    if (!this.multi || !m) return { id: this.clipId, path: m?.path ?? "", src: this.videoSrc, off: 0, end: this.duration, box: { x: 0, y: 0, w: this.srcW, h: this.srcH }, k: 1, name: m?.fileName ?? "", fill: false };
+    const i = indexAt(lens(this.clips), t);
+    const c = this.clips[i];
+    const fill = this.filled.includes(c.id);
+    const box = fitIn(c.info.video.width, c.info.video.height, this.srcW, this.srcH, fill);
+    return { id: c.id, path: c.path, src: c.src, off: this.clipStarts[i], end: this.clipStarts[i] + c.info.duration, box, k: box.w / Math.max(1, c.info.video.width), name: c.info.fileName, fill };
+  }
+
+  /** The playhead moves into another file: its player takes over. */
+  private enterClip(c: TimelineClip) {
+    const old = this.video;
+    this.playWhenReady ||= !this.paused;
+    this.clipId = c.id;
+    this.videoSrc = c.src;
+    this.usingProxy = c.proxy !== "";
+    this.proxyRemuxed = c.proxy === "copy";
+    this.queuedSeek = null;
+    this.video = this.els.get(c.id) ?? null;
+    if (old !== this.video) old?.pause();
+  }
+
+  /** Where a player that is not at the playhead waits, in its file's time: where playback would enter it. */
+  waitTime(id: number): number {
+    const i = this.clips.findIndex((c) => c.id === id);
+    if (i < 0) return 0;
+    const [a, b] = [this.clipStarts[i], this.clipStarts[i] + this.clips[i].info.duration];
+    const n = this.nextRange;
+    return this.frameTime(n !== null && n >= a - 1e-6 && n < b - 1e-6 ? n : a, i);
+  }
+
+  /** The player's time for timeline time t in file i: the middle of the frame that holds it. */
+  private frameTime(t: number, i: number): number {
+    const v = this.clips[i].info.video;
+    const at = Math.max(0, t - this.clipStarts[i]);
+    return v.vfr || !(v.fps > 0) ? at : (Math.floor(at * v.fps + 1e-4) + 0.5) / v.fps;
+  }
+
+  private proxying = new Set<string>();
+  private proxyTurn: Promise<unknown> = Promise.resolve();
+  /** A preview copy for one file of several; the backend makes one at a time. */
+  private async clipProxy(id: number) {
+    const c = this.clips.find((x) => x.id === id);
+    if (!c || this.proxying.has(c.path)) return;
+    if (c.proxy === "480p") {
+      this.error = `The preview copy of ${c.info.fileName} cannot be played either. Encoding may still work.`;
+      return;
+    }
+    this.proxying.add(c.path);
+    const before = this.proxyTurn;
+    let done = () => {};
+    this.proxyTurn = new Promise<void>((r) => (done = r));
+    await before;
+    const here = () => this.clips.some((x) => x.id === id);
+    try {
+      if (!here()) return;
+      this.proxyFor = id;
+      this.proxyFraction = 0;
+      const p = await ipc.makeProxy(c.path, c.proxy === "");
+      const made: TimelineClip = { ...c, src: convertFileSrc(p.path), proxy: p.remuxed ? "copy" : "480p" };
+      this.clipPool.set(id, made);
+      if (!here()) return;
+      this.clips = this.clips.map((x) => (x.id === id ? made : x));
+      if (id === this.clipId) {
+        this.videoSrc = made.src;
+        this.usingProxy = true;
+        this.proxyRemuxed = p.remuxed;
+      }
+    } catch (e) {
+      const msg = ipc.errText(e);
+      if (here() && msg !== "Canceled") this.error = `Could not make a preview copy of ${c.info.fileName}: ${msg}`;
+    } finally {
+      if (this.proxyFor === id) {
+        this.proxyFor = null;
+        this.proxyFraction = null;
+      }
+      this.proxying.delete(c.path);
+      done();
+    }
+  }
+
   /** The webview cannot play the source: make an H.264 preview copy and play that. */
-  async useProxy() {
+  async useProxy(id = this.clipId) {
+    if (this.multi) return this.clipProxy(id);
     const m = this.media;
     if (!m || this.proxyFraction !== null) return;
     if (this.usingProxy && !this.proxyRemuxed) {
@@ -1407,6 +1761,14 @@ class AppState {
     try {
       const p = await ipc.makeProxy(m.path, remux);
       if (this.media?.path !== m.path) return; // another file was opened meanwhile
+      // other files were added meanwhile: the copy goes to the clip
+      const c = this.clips.find((x) => x.id === id);
+      if (c) {
+        const made: TimelineClip = { ...c, src: convertFileSrc(p.path), proxy: p.remuxed ? "copy" : "480p" };
+        this.clipPool.set(id, made);
+        this.clips = this.clips.map((x) => (x.id === id ? made : x));
+        if (id !== this.clipId) return;
+      }
       this.usingProxy = true;
       this.proxyRemuxed = p.remuxed;
       this.videoSrc = convertFileSrc(p.path);
@@ -1433,6 +1795,7 @@ class AppState {
     const v = Math.min(Math.max(0, t), d > 0 ? d : t);
     this.current = v;
     this.lastT = v;
+    if (this.multi) return this.seekClips(v);
     const el = this.video;
     if (!el) return;
     const at = this.videoTimeOf(v);
@@ -1445,12 +1808,51 @@ class AppState {
     this.editSeek = v;
   }
 
+  /** seek with several files: the file at v takes over, and its player goes to v. */
+  private seekClips(v: number) {
+    const c = this.clips[indexAt(lens(this.clips), v)];
+    if (c.id !== this.clipId) this.enterClip(c);
+    this.editSeek = v;
+    const el = this.video;
+    // not loaded yet: Player's onMeta seeks to the playhead once it is
+    this.seekPending = true;
+    if (!el || el.readyState < 1) return;
+    const at = this.videoTimeOf(v);
+    if (el.seeking) this.queuedSeek = at;
+    else if (el.readyState >= 2 && Math.abs(el.currentTime - at) < 0.002) this.clipReady();
+    else el.currentTime = at;
+    this.resume();
+  }
+  /** The player at the playhead has its frame: it shows, and the one before it hides. */
+  private clipReady() {
+    this.seekPending = false;
+    this.shownId = this.clipId;
+  }
+  private resume() {
+    if (!this.playWhenReady || !this.video) return;
+    this.playWhenReady = false;
+    void this.video.play().catch(() => {});
+  }
+  /** Play from timeline time t. */
+  private playFrom(t: number) {
+    this.playWhenReady = this.multi;
+    this.seek(t);
+    if (this.video?.paused) void this.video.play().catch(() => {});
+  }
+  /** The playhead at the end of a range: with several files, on its last frame when it ends
+   *  at a join, not on the first frame of the next file. */
+  seekEnd(t: number) {
+    const join = this.multi && this.clipStarts.some((s) => s > 0 && Math.abs(s - t) < 1e-3);
+    this.seek(join ? t - 0.5 / this.fpsSrc : t);
+  }
+
   /**
    * Where the player is sent for playhead time t: the middle of the frame that
    * holds t, as the engine counts it (plan.rs snap_to_frames). At a frame's exact
    * start (a typed 10.000) the player picks either neighbour depending on rounding.
    */
   videoTimeOf(t: number): number {
+    if (this.multi) return this.frameTime(t, Math.max(0, this.clipIndex));
     const f = this.fpsSrc;
     if (!(f > 0) || this.media?.video.vfr || this.audioOnly) return t;
     return (Math.floor(t * f + 1e-4) + 0.5) / f;
@@ -1464,26 +1866,34 @@ class AppState {
       this.queuedSeek = null;
       return false;
     }
-    this.seekPending = false;
+    this.clipReady();
     return true;
   }
 
   togglePlay() {
     const v = this.video;
     if (!v || !this.media) return;
+    if (this.playWhenReady) {
+      // going over to another file, which starts when it is ready: stop there instead
+      this.playWhenReady = false;
+      this.paused = true;
+      v.pause();
+      return;
+    }
+    if (v.paused && this.multi && !(this.playEdit && this.hasRange) && !this.selSeg && this.current >= this.duration - 0.05) return this.playFrom(0);
     if (v.paused && this.playEdit && this.outSegments.length) {
       // continue the edit from the range under the playhead, or from the first
       // (tickEdit finds the range from the playhead)
       const i = this.outSegments.findIndex((s) => this.current >= s.start && this.current < s.end - 0.01);
-      if (i < 0) this.seek(this.outSegments[0].start);
-      else this.editSeek = this.current;
+      if (i < 0) return this.playFrom(this.outSegments[0].start);
+      this.editSeek = this.current;
       void v.play().catch(() => {});
       return;
     }
     if (v.paused) {
       // a selected range is what is being made: play it, from its start when the playhead is outside it
       const s = this.selSeg;
-      if (s && (this.current >= s.end - 0.001 || this.current < s.start)) this.seek(s.start);
+      if (s && (this.current >= s.end - 0.001 || this.current < s.start)) return this.playFrom(s.start);
       void v.play().catch(() => {});
     } else v.pause();
   }
@@ -1511,6 +1921,17 @@ class AppState {
   stepFrame(n: number) {
     if (!this.media || this.audioOnly) return;
     this.video?.pause();
+    if (this.multi) {
+      // a frame of the file at the playhead, or the nearest one of the file beside it
+      const i = this.clipIndex;
+      const { fps, vfr } = this.clips[i].info.video;
+      const f = fps > 0 ? fps : 30;
+      const [a, b] = [this.clipStarts[i], this.clipStarts[i] + this.clips[i].info.duration];
+      const to = a + (Math.floor((this.current - a) * f + 1e-4) + n + (vfr ? 0 : 0.5)) / f;
+      if (to < a) this.seek(i > 0 ? a - 0.5 / (this.clips[i - 1].info.video.fps || 30) : 0);
+      else this.seek(to >= b - 1e-3 ? Math.min(b, this.duration - 0.5 / f) : to);
+      return;
+    }
     // to the middle of the frame: at a frame's exact start time rounding decides
     // which of two frames the player shows. The engine cuts at the frame that
     // holds a time (plan.rs snap_to_frames), so this is the frame that gets cut.
@@ -1523,9 +1944,10 @@ class AppState {
   /** Called every animation frame while playing. */
   tick() {
     const v = this.video;
-    if (!v) return;
+    // several files: until the player at the playhead has its frame, its time is not the playhead's
+    if (!v || (this.multi && (this.seekPending || v.readyState < 2))) return;
     const prev = this.lastT;
-    this.current = v.currentTime;
+    this.current = this.clipOff + v.currentTime;
     this.lastT = this.current;
     if (this.playEdit) {
       this.tickEdit(v);
@@ -1538,7 +1960,7 @@ class AppState {
       if (this.loop) this.seek(s.start);
       else {
         v.pause();
-        this.seek(s.end);
+        this.seekEnd(s.end);
       }
     }
   }
@@ -1575,17 +1997,15 @@ class AppState {
         return;
       }
     }
-    this.seek(list[next].start);
+    this.playFrom(list[next].start);
     this.editId = list[next].id ?? null;
     this.editSeek = null;
-    if (v.paused) void v.play().catch(() => {});
   }
 
   togglePlayEdit() {
     this.playEdit = !this.playEdit;
     if (this.playEdit && this.outSegments.length) {
-      this.seek(this.outSegments[0].start);
-      void this.video?.play().catch(() => {});
+      this.playFrom(this.outSegments[0].start);
     } else this.video?.pause();
   }
 
@@ -1595,6 +2015,21 @@ class AppState {
     if (from < 0 || from >= ids.length || to < 0 || to >= ids.length || from === to) return;
     const [id] = ids.splice(from, 1);
     ids.splice(to, 0, id);
+    if (this.multi) {
+      // Play then plays the new order
+      this.playEdit = true;
+      // one range per clip: the clips themselves move, so their row and the output stay the same
+      const byId = new Map(this.segments.map((s) => [s.id, s]));
+      const files = orderFor(ids.map((x) => byId.get(x) as Segment), lens(this.clips));
+      if (files) {
+        const moved = this.fileAt((byId.get(id) as Segment).start);
+        this.noteEdit();
+        this.order = null;
+        this.changeFiles(files.map((f) => this.clips.find((c) => c.id === f) as TimelineClip));
+        this.nextLabel = `Moved ${moved.name} to place ${files.indexOf(moved.id) + 1}`;
+        return;
+      }
+    }
     this.order = ids;
   }
 
@@ -1609,6 +2044,17 @@ class AppState {
       return;
     }
     const s = this.selSeg;
+    if (this.multi) {
+      // the end of a file: the end of the selected range too, or on into the next file
+      const end = this.clipOff + (this.clips[this.clipIndex]?.info.duration ?? 0);
+      const last = this.clipIndex === this.clips.length - 1;
+      if (s && s.end > this.clipOff && s.end <= end + 0.02 && s.start < end) {
+        if (this.loop) this.playFrom(s.start);
+        else this.seekEnd(s.end);
+      } else if (!last) this.playFrom(end);
+      else if (this.loop && s) this.playFrom(s.start);
+      return;
+    }
     if (this.loop && s && this.video) {
       this.seek(s.start);
       void this.video.play().catch(() => {});
@@ -2133,7 +2579,8 @@ class AppState {
       this.toast({ kind: "info", title: "Nothing to follow", text: "Track follows the selected range from the playhead; put the playhead inside the range first.", path: null });
       return null;
     }
-    const end = s ? s.end : this.duration;
+    // one file at a time is tracked
+    const end = Math.min(s ? s.end : this.duration, this.fileAt(start).end);
     if (end - start < 0.2) {
       this.toast({ kind: "info", title: "Nothing to follow", text: "Put the playhead before the end of the range first.", path: null });
       return null;
@@ -2156,7 +2603,10 @@ class AppState {
     const span = this.trackSpan();
     if (!span) return;
     const [start, end] = span;
-    const src = fromView(viewBox, this.srcW, this.srcH, this.turn);
+    const f = this.fileAt(start);
+    const inFrame = fromView(viewBox, this.srcW, this.srcH, this.turn);
+    const src = { x: Math.max(0, (inFrame.x - f.box.x) / f.k), y: Math.max(0, (inFrame.y - f.box.y) / f.k), w: inFrame.w / f.k, h: inFrame.h / f.k };
+    this.workPath = f.path;
     const rect = { x: Math.round(src.x), y: Math.round(src.y), w: Math.max(8, Math.round(src.w)), h: Math.max(8, Math.round(src.h)) };
     this.following = 0;
     // the setting names a tracker; it runs when installed (src-tauri install.rs), else the built-in one
@@ -2164,7 +2614,15 @@ class AppState {
     const have = want === "vittrack" || want === "sam2" ? await ipc.toolInstalled(want).catch(() => null) : null;
     this.trackingWith = this.trackerLabel(have ? want : "");
     try {
-      const pts = await ipc.trackBox(m.path, start, end, rect);
+      const pts = (await ipc.trackBox(f.path, start - f.off, end - f.off, rect)).map((p) => ({
+        ...p,
+        t: p.t + f.off,
+        x: f.box.x + p.x * f.k,
+        y: f.box.y + p.y * f.k,
+        w: p.w * f.k,
+        h: p.h * f.k,
+      }));
+      if (this.filesMoved(f)) return;
       if (this.media?.path !== m.path || !pts.length) return;
       // the zoom's frame: the crop (or the whole picture) as shown
       const frame = this.zoomFrame;
@@ -2252,15 +2710,20 @@ class AppState {
     const span = this.trackSpan();
     if (!span) return;
     const [start, end] = span;
+    const f = this.fileAt(start);
+    this.workPath = f.path;
     const src = pts.map((p) => {
       const c = fromView({ x: p.x, y: p.y, w: 0, h: 0 }, this.srcW, this.srcH, this.turn);
-      return [c.x, c.y] as [number, number];
+      return [(c.x - f.box.x) / f.k, (c.y - f.box.y) / f.k] as [number, number];
     });
     const face = this.pointsKind === "face";
     this.following = 0;
     this.trackingWith = face ? "the face finder (OpenCV)" : pts.length > 1 ? "the point tracker (2 points: position and turn)" : "the point tracker";
     try {
-      const fr = face ? await ipc.trackFace(m.path, start, end, src[0]) : await ipc.trackPoints(m.path, start, end, src);
+      const [a, b] = [start - f.off, end - f.off];
+      const got = face ? await ipc.trackFace(f.path, a, b, src[0]) : await ipc.trackPoints(f.path, a, b, src);
+      if (this.filesMoved(f)) return;
+      const fr = got.map((g) => ({ ...g, t: g.t + f.off, p: g.p.map(([x, y, s]) => [f.box.x + x * f.k, f.box.y + y * f.k, s] as [number, number, number]) }));
       if (this.media?.path !== m.path || !fr.length) return;
       const [W, H] = [this.viewW, this.viewH];
       const ts = fr.map((f) => f.t);
@@ -2302,7 +2765,7 @@ class AppState {
       this.zoomPoints = zoomMath.clean([...keep, ...made]);
       this.followSel = [];
       this.followLane = true;
-      const weak = fr.filter((f) => f.p.some((p) => p[2] < 0.5)).length;
+      const weak = fr.filter((g) => g.p.some((p) => p[2] < 0.5)).length;
       const turned = face || pts.length > 1 ? ` The view turns ${Math.round(Math.min(...sr))} to ${Math.round(Math.max(...sr))} degrees to keep ${face ? "the eyes" : "the line between the points"} level.` : "";
       this.toast({
         kind: "info",
@@ -2317,6 +2780,13 @@ class AppState {
     } finally {
       this.following = null;
     }
+  }
+
+  /** The clips were rearranged while one was tracked: the times found are no longer its times. */
+  private filesMoved(f: { id: number; off: number }): boolean {
+    if (!this.multi || (this.clips.some((c) => c.id === f.id) && this.clipStarts[this.clips.findIndex((c) => c.id === f.id)] === f.off)) return false;
+    this.toast({ kind: "info", title: "Tracking was dropped", text: "The clips on the timeline changed while it ran. Track again.", path: null });
+    return true;
   }
 
   cancelPoints() {
@@ -2352,14 +2822,18 @@ class AppState {
     if (!m || m.audioOnly || this.autoColorBusy) return;
     this.autoColorBusy = true;
     try {
-      const segs = this.segments.filter((s) => s.end > s.start).map((s) => [s.start, s.end] as [number, number]);
-      const r = await ipc.autoColor(m.path, segs, this.wbMethod);
+      // several files: measured on the one at the playhead
+      const f = this.fileAt(this.current);
+      const segs = this.segments
+        .map((s) => [Math.max(s.start, f.off) - f.off, Math.min(s.end, f.end) - f.off] as [number, number])
+        .filter(([a, b]) => b - a > 0.01);
+      const r = await ipc.autoColor(f.path, segs, this.wbMethod);
       if (this.media?.path !== m.path) return;
       const a = r.adjust;
       this.adjust = { ...this.adjust, temperature: a.temperature ?? 0, tint: a.tint ?? 0, brightness: a.brightness, contrast: a.contrast, gamma: a.gamma };
       this.toast({
         kind: "info",
-        title: `Auto color, from ${r.frames} frames`,
+        title: `Auto color, from ${r.frames} frames${this.multi ? ` of ${f.name}` : ""}`,
         text: `${r.notes.join(" ")} Hold the eye (or \\) to compare with the original; the sliders can change it; Reset all removes it.`,
         path: null,
       });
@@ -2777,10 +3251,18 @@ class AppState {
     this.video?.pause();
     try {
       const s = this.spec;
+      const f = this.fileAt(this.current);
+      // the crop in the file's own pixels, and only where its picture is
+      // (a clip that fills the frame reaches past it: the part in the frame)
+      const c = this.crop ?? (f.fill ? { x: 0, y: 0, w: this.srcW, h: this.srcH } : null);
+      const [cw, ch] = [f.box.w / f.k, f.box.h / f.k];
+      const x = c ? Math.min(Math.max(0, (c.x - f.box.x) / f.k), cw - 2) : 0;
+      const y = c ? Math.min(Math.max(0, (c.y - f.box.y) / f.k), ch - 2) : 0;
+      const crop = c && { x, y, w: Math.max(2, Math.min((c.x + c.w - f.box.x) / f.k, cw) - x), h: Math.max(2, Math.min((c.y + c.h - f.box.y) / f.k, ch) - y) };
       const path =
         processed && s
           ? await ipc.exportFrameProcessed($state.snapshot(s) as EncodeSpec, this.current)
-          : await ipc.exportFrame(m.path, this.current, this.crop ? { ...this.crop } : null);
+          : await ipc.exportFrame(f.path, this.current - f.off, crop);
       this.toast({ kind: "done", title: processed ? "Frame saved as encoded (filters and size)" : "Frame saved", text: path, path });
     } catch (e) {
       this.error = `Could not save the frame: ${ipc.errText(e)}`;
@@ -2916,14 +3398,32 @@ class AppState {
   /** fewer cuts (only clear ones), normal, or more (also between similar shots); remembered */
   cutSensitivity = $state<ipc.CutSensitivity>(load<ipc.CutSensitivity>("cutSensitivity") ?? "normal");
 
+  /** Progress of the file being searched, as the share of all of them. */
+  private cutsDone = [0, 1];
+  cutsProgress(f: number) {
+    const [done, n] = this.cutsDone;
+    this.cutsFraction = (done + Math.min(1, Math.max(0, f))) / n;
+  }
+
   async findCuts(quiet = false) {
     const m = this.media;
     if (!m || m.audioOnly || this.findingCuts || this.ffmpegMissing) return;
     this.findingCuts = true;
     this.cutsFraction = 0;
     try {
-      const c = await ipc.sceneCuts(m.path, this.cutSensitivity);
-      if (this.media?.path !== m.path) return;
+      const seq = this.openSeq;
+      const files = this.files;
+      const found = new Map<number, number[]>();
+      for (const [i, f] of files.entries()) {
+        this.cutsDone = [i, files.length];
+        this.workPath = f.path;
+        found.set(f.id, await ipc.sceneCuts(f.path, this.cutSensitivity));
+        if (seq !== this.openSeq) return;
+      }
+      // where the files are now: they may have been rearranged meanwhile
+      const now = this.files;
+      const at = startsOf(lens(now));
+      const c = now.flatMap((f, i) => (found.get(f.id) ?? []).map((t) => t + at[i]));
       this.cuts = c;
       if (!quiet) this.toast({ kind: "info", title: `${c.length} scene cut${c.length === 1 ? "" : "s"} found`, text: "Range edges snap to them; [ and ] jump between them.", path: null });
     } catch (e) {
@@ -2955,8 +3455,18 @@ class AppState {
     if (!m || m.audioOnly || this.detectingCrop || this.ffmpegMissing) return;
     this.detectingCrop = true;
     try {
-      const c = await ipc.detectCrop(m.path);
+      const f = this.fileAt(this.current);
+      const own = await ipc.detectCrop(f.path);
       if (this.media?.path !== m.path) return;
+      // on the timeline's frame, and inside it
+      const [x, y] = own ? [Math.max(0, f.box.x + own.x * f.k), Math.max(0, f.box.y + own.y * f.k)] : [0, 0];
+      const c =
+        own &&
+        round(
+          { x, y, w: Math.min(this.srcW, f.box.x + (own.x + own.w) * f.k) - x, h: Math.min(this.srcH, f.box.y + (own.y + own.h) * f.k) - y },
+          this.srcW,
+          this.srcH,
+        );
       if (c) {
         this.setCrop(c);
         this.toast({ kind: "info", title: "Black bars cropped", text: `${c.w}x${c.h} at ${c.x},${c.y}. Ctrl+Z undoes it.`, path: null });
@@ -2970,8 +3480,21 @@ class AppState {
 
   /** Open a job's source in the editor with the job's ranges, crop and flips. */
   async editJob(j: Job) {
-    if (!(await this.open(j.spec.input, false))) return;
     const s = j.spec;
+    const files = s.clips ?? [];
+    if (files.length > 1) {
+      // the timeline as it was: every file, in the job's order
+      const infos: MediaInfo[] = [];
+      try {
+        for (const c of files) infos.push(await ipc.probe(c.path));
+      } catch (e) {
+        this.error = `Could not open the job's clips: ${ipc.errText(e)}`;
+        return;
+      }
+      await this.openFiles(infos);
+      if (!this.multi) return;
+      this.filled = this.clips.filter((_, i) => files[i]?.fill).map((c) => c.id);
+    } else if (!(await this.open(s.input, false))) return;
     // a joined job: only the ranges of its first file belong on this timeline
     this.segments = s.segments.filter((_, i) => !s.segmentSources?.[i] || s.segmentSources[i] === s.input).map((g) => ({ ...g }));
     this.order = null;

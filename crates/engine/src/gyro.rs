@@ -129,7 +129,7 @@ pub fn run_gyroflow(gyroflow: &Path, input: &Path, output: &Path, audio: bool, c
 /// onto the result. `work` is a file name prefix for the temporary files.
 /// `on_fraction` gets 0..1 over the whole preparation.
 pub fn prepare(ffmpeg: &Path, gyro: &Gyro, spec: &EncodeSpec, info: &MediaInfo, work: &Path, cancel: &Cancel, mut on_fraction: impl FnMut(f64)) -> Result<Prepared, RunError> {
-    if spec.segment_sources.iter().any(|s| s.is_some()) || spec.layout.is_some() {
+    if spec.segment_sources.iter().any(|s| s.is_some()) || spec.layout.is_some() || crate::clips::on(spec) {
         return Err(RunError::Failed("Gyroflow stabilizes one file; ranges from other files (Splits, joined files) need vid.stab or deshake.".into()));
     }
     let v = &info.video;

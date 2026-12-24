@@ -93,9 +93,10 @@ async fn quality_check(app: AppHandle, spec: EncodeSpec) -> Result<f64, String> 
     blocking(move || {
         let state = app.state::<AppState>();
         let ffmpeg = state.ffmpeg()?;
-        let info = state.media(&spec.input)?;
+        let info = state.source(&spec)?;
+        let sources = state.sources(&spec)?;
         let dir = state.cache_dir.join("quality");
-        strip_job(&app, "quality", |c| quality::check(&ffmpeg, &spec, &info, state.zscale(), &dir, c))
+        strip_job(&app, "quality", |c| quality::check(&ffmpeg, &spec, &info, state.zscale(), Some(&sources), &dir, c))
     })
     .await
 }
@@ -524,7 +525,7 @@ async fn make_proxy(app: AppHandle, path: String, remux: Option<bool>) -> Result
 async fn plan(app: AppHandle, spec: EncodeSpec) -> Result<PlanInfo, String> {
     blocking(move || {
         let state = app.state::<AppState>();
-        let info = state.media(&spec.input)?;
+        let info = state.source(&spec)?;
         // the player shows the logo and the picture of a sound file through the asset
         // protocol; only image files are added
         for path in spec.overlay.as_ref().map(|o| &o.path).into_iter().chain(spec.cover.as_ref()) {
@@ -792,9 +793,11 @@ async fn export_frame_processed(app: AppHandle, spec: EncodeSpec, time: f64) -> 
     blocking(move || {
         let state = app.state::<AppState>();
         let ffmpeg = state.ffmpeg()?;
-        let info = state.media(&spec.input)?;
-        let out = naming::frame_path(&spec.input, time, state.output_dir().as_deref());
-        let out = run::export_frame_processed(&ffmpeg, &spec, &info, time, &out, state.zscale())?;
+        let info = state.source(&spec)?;
+        // named by the clip the frame is in, like the plain frame
+        let (file, at) = comfywebm_engine::clips::file_at(&spec, time);
+        let out = naming::frame_path(&file, at, state.output_dir().as_deref());
+        let out = run::export_frame_processed(&ffmpeg, &spec, &info, time, &out, state.zscale(), Some(&state.sources(&spec)?))?;
         Ok(out.to_string_lossy().into_owned())
     })
     .await
@@ -807,7 +810,8 @@ async fn preview_sample(app: AppHandle, spec: EncodeSpec, at: f64, secs: Option<
         let state = app.state::<AppState>();
         let samples = app.state::<Samples>();
         let ffmpeg = state.ffmpeg()?;
-        let info = state.media(&spec.input)?;
+        let info = state.source(&spec)?;
+        let sources = state.sources(&spec)?;
         let dir = state.cache_dir.join("samples");
         std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         // a newer sample replaces one still encoding
@@ -819,7 +823,7 @@ async fn preview_sample(app: AppHandle, spec: EncodeSpec, at: f64, secs: Option<
         let out = dir.join(format!("sample-{}-{n}.{}", std::process::id(), spec.ext()));
         let gyro = state.gyro();
         let rife = install::rife_tool(&app.state::<install::ToolsDir>().0, state.tools().0.ffprobe);
-        let res = run::sample(&ffmpeg, &spec, &info, at, &out, state.zscale(), secs.unwrap_or(run::SAMPLE_SECS), gyro.as_ref(), rife.as_ref(), &cancel);
+        let res = run::sample(&ffmpeg, &spec, &info, at, &out, state.zscale(), Some(&sources), secs.unwrap_or(run::SAMPLE_SECS), gyro.as_ref(), rife.as_ref(), &cancel);
         {
             let mut r = samples.running.lock().unwrap();
             if r.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {

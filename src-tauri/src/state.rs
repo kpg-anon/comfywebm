@@ -199,10 +199,15 @@ impl AppState {
         Ok(info)
     }
 
-    /// Probe results of the other files a spec joins (`segment_sources`).
+    /// The probe of a spec's source: its input, as long as the timeline when that has several files.
+    pub fn source(&self, spec: &comfywebm_engine::EncodeSpec) -> Result<MediaInfo, String> {
+        Ok(comfywebm_engine::clips::info(spec, self.media(&spec.input)?))
+    }
+
+    /// Probe results of the other files a spec joins (`segment_sources`, `clips`).
     pub fn sources(&self, spec: &comfywebm_engine::EncodeSpec) -> Result<HashMap<String, MediaInfo>, String> {
         let mut m = HashMap::new();
-        for p in spec.segment_sources.iter().flatten() {
+        for p in spec.segment_sources.iter().flatten().chain(spec.clips.iter().map(|c| &c.path)) {
             if p != &spec.input && !m.contains_key(p) {
                 m.insert(p.clone(), self.media(p)?);
             }

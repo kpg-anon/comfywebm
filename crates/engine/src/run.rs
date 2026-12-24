@@ -427,6 +427,7 @@ pub fn sample(
     at: f64,
     out: &Path,
     zscale: bool,
+    sources: Option<&std::collections::HashMap<String, MediaInfo>>,
     secs: f64,
     gyro: Option<&crate::gyro::Gyro>,
     rife: Option<&crate::rife::Rife>,
@@ -445,7 +446,7 @@ pub fn sample(
         own.segments = keep;
         own.segment_sources.clear();
     }
-    let full = plan::build(&own, info, &Opts { display: true, zscale, ..Opts::new("", "") })?;
+    let full = plan::build(&own, info, &Opts { display: true, zscale, sources, ..Opts::new("", "") })?;
     let mut s = own.clone();
     let secs = if secs.is_finite() && secs > 0.0 { secs.min(30.0) } else { SAMPLE_SECS };
     let mut start = at.max(0.0);
@@ -487,7 +488,7 @@ pub fn sample(
         None => (s, info),
     };
     let _rife_cleanup = Cleanup { passlog: PathBuf::from("comfywebm-no-such-prefix"), files: rife_files };
-    let opts = Opts { video_kbps: full.video_kbps, zscale, single_pass: true, ..Opts::new(&out_s, &passlog_s) };
+    let opts = Opts { video_kbps: full.video_kbps, zscale, sources, single_pass: true, ..Opts::new(&out_s, &passlog_s) };
     let planned = plan::build(&s, info, &opts)?;
     let res = run_prepasses(ffmpeg, &planned, cancel, |_, _| {}).and_then(|()| run_ffmpeg(ffmpeg, &planned.passes[0], planned.duration_out, cancel, |_| {}));
     if res.is_err() {
@@ -499,7 +500,15 @@ pub fn sample(
 /// One PNG of the output picture at source time `time`: the job's filters,
 /// adjustments, crop, rotation, flips and scale applied, as the encode would
 /// see the frame (before the encoder). Returns the path written.
-pub fn export_frame_processed(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, time: f64, out: &Path, zscale: bool) -> Result<PathBuf, String> {
+pub fn export_frame_processed(
+    ffmpeg: &Path,
+    spec: &EncodeSpec,
+    info: &MediaInfo,
+    time: f64,
+    out: &Path,
+    zscale: bool,
+    sources: Option<&std::collections::HashMap<String, MediaInfo>>,
+) -> Result<PathBuf, String> {
     let mut s = spec.clone();
     let t = time.clamp(0.0, (info.duration - 0.05).max(0.0));
     // rotation keyframes: the frame keeps the clip's shape
@@ -524,7 +533,7 @@ pub fn export_frame_processed(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo
     let passlog = passlog_prefix();
     let _cleanup = Cleanup { passlog: passlog.clone(), files: Vec::new() };
     let passlog_s = passlog.to_string_lossy().into_owned();
-    let planned = plan::build(&s, info, &Opts { zscale, single_pass: true, frame: true, ..Opts::new(&part_s, &passlog_s) })?;
+    let planned = plan::build(&s, info, &Opts { zscale, sources, single_pass: true, frame: true, ..Opts::new(&part_s, &passlog_s) })?;
     let cancel = Cancel::new();
     let res = run_prepasses(ffmpeg, &planned, &cancel, |_, _| {}).and_then(|()| run_ffmpeg(ffmpeg, &planned.passes[0], planned.duration_out, &cancel, |_| {}));
     if let Err(e) = res {
@@ -622,6 +631,7 @@ pub fn export_frame(ffmpeg: &Path, info: &MediaInfo, time: f64, crop: Option<Cro
             stabilize: None,
             tonemap: v.hdr && zscale,
             anamorphic: v.anamorphic,
+            fit: None,
             crop: g.crop,
             rotate: 0,
             mirror: false,

@@ -12,7 +12,9 @@
   import type { Crop, SpeedPoint, ZoomPoint } from "$lib/types";
   import Icon from "./Icon.svelte";
 
-  let video = $state<HTMLVideoElement>();
+  // the player at the playhead; with several files on the timeline the ones beside it are
+  // loaded too, hidden, so going over a join does not wait for a file to open
+  const video = $derived(app.video ?? undefined);
   let sw = $state(0);
   let sh = $state(0);
   // the plan command adds the logo file to the asset scope; a logo set while an older plan is
@@ -139,11 +141,31 @@
         : null,
   );
 
-  $effect(() => {
-    app.video = video ?? null;
-    return () => {
-      if (app.video === video) app.video = null;
+  function mount(el: HTMLVideoElement, id: number) {
+    app.els.set(id, el);
+    if (id === app.clipId) app.video = el;
+    return {
+      destroy() {
+        if (app.els.get(id) === el) app.els.delete(id);
+        // Not here: while an effect is torn down Svelte gives state as it was before the change
+        // that removed it. app.video would read as this player when another has just taken over,
+        // and clearing it then left the app without one (the loop from the last clip to the first).
+        queueMicrotask(() => {
+          if (app.video === el) app.video = null;
+        });
+      },
     };
+  }
+  // the hidden players wait on the frame where playback would enter their file
+  function wait(id: number) {
+    const el = app.els.get(id);
+    if (!el || id === app.clipId || el.readyState < 1) return;
+    el.pause();
+    const t = app.waitTime(id);
+    if (!el.seeking && Math.abs(el.currentTime - t) > 0.002) el.currentTime = t;
+  }
+  $effect(() => {
+    for (const p of app.players) if (p.id !== app.shownId) wait(p.id);
   });
 
   // The picture box inside the stage. object-fit would letterbox; the box is
@@ -177,7 +199,7 @@
     }
     let id = 0;
     const each = (_: number, m: { mediaTime: number }) => {
-      frameT = m.mediaTime;
+      frameT = app.clipOff + m.mediaTime;
       id = v.requestVideoFrameCallback!(each);
     };
     id = v.requestVideoFrameCallback(each);
@@ -324,7 +346,7 @@
       const a = app.rotating ? app.rotateAt(frameT ?? app.current) : app.viewRotate;
       // the picture covering the frame at this angle, in canvas pixels per source pixel
       const s = cw / Math.max(1e-6, rot.windowW(c.w, c.h, rF, a, true));
-      const vk = v.videoWidth / Math.max(1, app.srcW);
+      const f = app.fileAt(app.current).box;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, cw, ch);
       ctx.translate(cw / 2, ch / 2);
@@ -333,9 +355,16 @@
       ctx.rotate((a * Math.PI) / 180);
       ctx.scale(s, s);
       try {
-        ctx.drawImage(v, c.x * vk, c.y * vk, c.w * vk, c.h * vk, -c.w / 2, -c.h / 2, c.w, c.h);
+        // the whole file where it lies in the frame, cut to the crop
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(-c.w / 2, -c.h / 2, c.w, c.h);
+        ctx.clip();
+        ctx.drawImage(v, f.x - c.x - c.w / 2, f.y - c.y - c.h / 2, f.w, f.h);
       } catch {
         // not decoded yet
+      } finally {
+        ctx.restore();
       }
     };
     draw();
@@ -361,9 +390,12 @@
 
   // the preview's mute and volume (the speaker in the corner, M)
   $effect(() => {
-    if (!video) return;
-    video.muted = app.muted;
-    video.volume = app.volume;
+    void app.players;
+    void video;
+    for (const v of app.els.values()) {
+      v.muted = app.muted;
+      v.volume = app.volume;
+    }
   });
   const hasSound = $derived(!!app.media?.audio.length);
 
@@ -422,9 +454,11 @@
   $effect(() => {
     if (app.speedRamp.length) return;
     const r = Math.min(16, Math.max(0.0625, Number(app.speed) || 1));
-    if (video) {
-      video.defaultPlaybackRate = r;
-      video.playbackRate = r;
+    void app.players;
+    void video;
+    for (const v of app.els.values()) {
+      v.defaultPlaybackRate = r;
+      v.playbackRate = r;
     }
   });
   // A speed ramp: the rate follows the ramp at the playhead, each frame. The
@@ -436,7 +470,7 @@
     if (!v || !pts.length) return;
     let raf = 0;
     const step = () => {
-      const r = ramp.speedAt(pts, v.currentTime);
+      const r = ramp.speedAt(pts, app.clipOff + v.currentTime);
       if (Math.abs(v.playbackRate - r) > 0.005) v.playbackRate = r;
       v.defaultPlaybackRate = r;
       raf = requestAnimationFrame(step);
@@ -494,13 +528,18 @@
     }
   }
 
-  function onMeta() {
-    const v = video;
+  function onMeta(id: number) {
+    const v = app.els.get(id);
     if (!v) return;
     // no picture: the webview cannot decode the video (a sound file has none)
     if (v.videoWidth === 0 && !app.audioOnly) {
-      void app.useProxy();
+      void app.useProxy(id);
       return;
+    }
+    if (id !== app.clipId) return wait(id);
+    if (app.multi) {
+      app.queuedSeek = null;
+      return app.seek(app.current);
     }
     // a new source: a seek on the old one ends without a seeked event
     app.queuedSeek = null;
@@ -519,29 +558,35 @@
       </div>
     {/if}
     <div class="spin" style:transform={spinCss}>
-    <div class="pic" style:left="{box.x}px" style:top="{box.y}px" style:width="{box.w}px" style:height="{box.h}px" style:transform={transform}>
+    <div class="pic" class:multi={app.multi} style:left="{box.x}px" style:top="{box.y}px" style:width="{box.w}px" style:height="{box.h}px" style:transform={transform}>
+      {#each app.players as p (p.id)}
       <!-- svelte-ignore a11y_media_has_caption -->
       <video
+      class:off={p.id !== app.shownId}
+      class:cover={app.multi && app.filled.includes(p.id)}
       style:filter={showAdj ? "url(#cwm-adjust)" : null}
-      bind:this={video}
-      src={app.videoSrc}
+      use:mount={p.id}
+      src={p.src}
       preload="auto"
       playsinline
       tabindex="-1"
-      onloadedmetadata={onMeta}
-      onerror={() => void app.useProxy()}
-      onplay={() => (app.paused = false)}
+      onloadedmetadata={() => onMeta(p.id)}
+      onerror={() => void app.useProxy(p.id)}
+      onplay={() => p.id === app.clipId && (app.paused = false)}
       onpause={() => {
+        // a file that plays into the next one is not the end of playing
+        if (p.id !== app.clipId) return;
         app.paused = true;
-        if (video) app.current = video.currentTime;
+        if (video && !(app.multi && app.seekPending)) app.current = app.clipOff + video.currentTime;
       }}
       onseeked={() => {
+        if (p.id !== app.clipId) return wait(p.id);
         if (!app.seekDone()) return;
         // the playhead keeps its time when the player went to the middle of its frame;
         // it takes the player's time when the player ended elsewhere (past the end)
-        if (video && video.paused && Math.abs(video.currentTime - app.videoTimeOf(app.current)) > 1e-3) app.current = video.currentTime;
+        if (video && video.paused && Math.abs(video.currentTime - app.videoTimeOf(app.current)) > 1e-3) app.current = app.clipOff + video.currentTime;
       }}
-      onended={() => app.onEnded()}
+      onended={() => p.id === app.clipId && app.onEnded()}
       onclick={() => {
         if (panned) {
           panned = false;
@@ -550,6 +595,7 @@
         if (!app.cropMode) app.togglePlay();
       }}
       ></video>
+      {/each}
       {#if app.audioOnly && app.stillUrl}
         <img class="still" src={app.stillUrl} alt="" draggable="false" style:filter={showAdj ? "url(#cwm-adjust)" : null} />
       {/if}
@@ -738,9 +784,9 @@
 
   <AdjustFilter id="cwm-adjust" />
 
-  {#if app.proxyFraction !== null}
+  {#if app.proxyFraction !== null && (app.proxyFor === null || app.proxyFor === app.clipId)}
     <div class="note">
-      <div>This file cannot be played directly. Making a preview copy...</div>
+      <div>{app.multi ? app.fileAt(app.current).name : "This file"} cannot be played directly. Making a preview copy...</div>
       <div class="bar"><div style:width="{Math.round(app.proxyFraction * 100)}%"></div></div>
       <div class="mono muted">{Math.round(app.proxyFraction * 100)}%</div>
       <button class="btn small" onclick={() => ipc.proxyCancel().catch(() => {})}>Cancel</button>
@@ -927,6 +973,13 @@
     object-fit: contain;
     pointer-events: none;
   }
+  /* several files: one of another shape than the first has black bars, as in the encode */
+  .pic.multi {
+    background: #000;
+  }
+  video.off {
+    visibility: hidden;
+  }
   video {
     position: absolute;
     inset: 0;
@@ -934,6 +987,10 @@
     height: 100%;
     object-fit: contain;
     display: block;
+  }
+  /* a clip zoomed to fill the first one's frame */
+  video.cover {
+    object-fit: cover;
   }
   .note {
     position: absolute;

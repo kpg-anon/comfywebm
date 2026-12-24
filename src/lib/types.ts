@@ -202,6 +202,8 @@ export type EncodeSpec = {
   } | null;
   /** the file of each range by index (null = input); other files are fitted to input's size */
   segmentSources?: (string | null)[];
+  /** a timeline of several files, one after another (input is the first); all times are then timeline time */
+  clips?: { path: string; duration: number; /** zoomed to fill the first one's frame, not fitted with bars */ fill: boolean }[];
   /** splits */
   layout?: Layout | null;
   /** a sound file that replaces (mix false) or is mixed under the source's sound */

@@ -50,7 +50,7 @@ pub fn reference_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 /// The probe's VMAF, 0..100. `dir` holds the two temporary files (deleted after).
-pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, dir: &Path, cancel: &Cancel) -> Result<f64, RunError> {
+pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, sources: Option<&std::collections::HashMap<String, MediaInfo>>, dir: &Path, cancel: &Cancel) -> Result<f64, RunError> {
     if spec.layout.is_some() || spec.stream_copy || spec.codec.is_image() || spec.codec.is_audio() || spec.container == Container::Audio || info.audio_only {
         return Err(RunError::Failed("No quality check for this kind of output.".into()));
     }
@@ -58,7 +58,7 @@ pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, d
     // the full job: its bitrate and picture size
     let mut own = spec.clone();
     own.segment_sources.clear();
-    let full = plan::build(&own, info, &Opts { display: true, zscale, ..Opts::new("", "") })?;
+    let full = plan::build(&own, info, &Opts { display: true, zscale, sources, ..Opts::new("", "") })?;
     let (ws, we) = window(&own, info);
     let mut probe = own.clone();
     // rotation keyframes: the window keeps the clip's frame shape
@@ -77,7 +77,7 @@ pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, d
     probe.max_width = Some(full.out_width);
     probe.max_height = Some(full.out_height);
     // the reference: the same filters, no downscale past REF_LONG, practically lossless
-    let unscaled = plan::build(&EncodeSpec { max_width: None, max_height: None, auto_scale: false, ..probe.clone() }, info, &Opts { display: true, zscale, ..Opts::new("", "") })?;
+    let unscaled = plan::build(&EncodeSpec { max_width: None, max_height: None, auto_scale: false, ..probe.clone() }, info, &Opts { display: true, zscale, sources, ..Opts::new("", "") })?;
     let (rw, rh) = reference_size(unscaled.out_width, unscaled.out_height);
     let reference = EncodeSpec {
         container: Container::Mp4,
@@ -114,7 +114,7 @@ pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, d
         let probe_s = probe_out.to_string_lossy().into_owned();
         let log_s = passlog.to_string_lossy().into_owned();
         // two passes when the job has two: one pass scored 9 points under the full encode on the same frames, two passes 4
-        let p = plan::build(&probe, info, &Opts { video_kbps: full.video_kbps, zscale, ..Opts::new(&probe_s, &log_s) })?;
+        let p = plan::build(&probe, info, &Opts { video_kbps: full.video_kbps, zscale, sources, ..Opts::new(&probe_s, &log_s) })?;
         // the stabilizer's analysis (vid.stab), which the reference reads too
         crate::run::run_prepasses(ffmpeg, &p, cancel, |_, _| {})?;
         for pass in &p.passes {
@@ -122,7 +122,7 @@ pub fn check(ffmpeg: &Path, spec: &EncodeSpec, info: &MediaInfo, zscale: bool, d
         }
         let ref_s = ref_out.to_string_lossy().into_owned();
         // the same pass log prefix, so the reference is stabilized from the same analysis
-        let r = plan::build(&reference, info, &Opts { zscale, single_pass: true, ..Opts::new(&ref_s, &log_s) })?;
+        let r = plan::build(&reference, info, &Opts { zscale, sources, single_pass: true, ..Opts::new(&ref_s, &log_s) })?;
         let mut ref_args = r.passes[0].clone();
         to_matroska(&mut ref_args);
         if std::env::var_os("CWM_QUALITY_KEEP").is_some() {

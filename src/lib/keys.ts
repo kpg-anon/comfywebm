@@ -217,7 +217,7 @@ export function installKeys(actions: KeyActions): () => void {
           else app.markIn();
           break;
         case "o":
-          if (e.shiftKey) app.seek(app.end);
+          if (e.shiftKey) app.seekEnd(app.end);
           else app.markOut();
           break;
         case "n":

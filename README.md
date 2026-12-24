@@ -31,12 +31,12 @@
 https://github.com/user-attachments/assets/b768ecef-d245-4529-b50f-446d4b2a4199
 
 > [!NOTE]
-> **v1.2.6.** Splits: the preview shows the color adjustments (hold `\` for
-> the clips without them), Enter leaves crop mode, and with no gap there is no
-> longer a thin line between two parts, in the preview or, with "Whole
-> picture", in the output. The start page lists the five most recent files
-> and no longer scrolls sideways. 1.2.5 kept Play edit in the output order
-> after a click on the timeline.
+> **v1.2.7.** Join several videos on the timeline: "Add clips", or drop them on
+> it, then drag the blocks under the thumbnails to rearrange them. The crop,
+> adjustments, speed ramp and Follow work over all of them, and "Fill frame"
+> zooms clips of another shape until they fill the first one's frame. Opening
+> several videos at once now puts them on one timeline (dropped on the Queue
+> they are still one job each). The grey bar in the thumbnail strip is gone.
 
 ## Why
 
@@ -57,7 +57,8 @@ Windows, Linux and macOS.
 - **Fits the limit**: size mode encodes to 99% of the limit in two passes and
   tries again when the file is over it. Presets for 4chan, Discord and X, plus
   your own. Quality (CRF) mode when size does not matter.
-- **Edit on the timeline**: several ranges per file, thumbnails and the audio
+- **Edit on the timeline**: several clips joined into one file and rearranged by
+  dragging, several ranges per file, thumbnails and the audio
   waveform behind them, snapping, scene cut detection, undo and redo, frame
   stepping, loop playback.
 - **Picture**: crop with aspect presets and black bar detection, rotate,

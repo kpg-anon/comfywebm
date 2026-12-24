@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.2.7] - 2026-12-23
+
 ### Added
 
 - Several videos on the timeline, joined into one file: "Add clips" under the
